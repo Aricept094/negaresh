@@ -12,7 +12,7 @@ from bisect import bisect_right
 from typing import Any
 
 from .corpus import Corpus, load
-from .patches import _touches, checked_revision
+from .patches import ProtectedRanges, checked_revision
 from .textutil import ARABIC_DIGITS, DIACRITICS, LETTER_CLASS, NON_JOINING, PERSIAN_DIGITS, ZWNJ, is_persian_letter
 
 MECHANICS_VERSION = "3"
@@ -21,8 +21,13 @@ MAX_AUTO_PATCHES = 256  # validate_patches accepts at most 256 patches
 DEFAULT_PATCH_CHECKS = {"M01", "M02", "M06", "M07"}
 
 L = LETTER_CLASS
+# Scan block openers before inline literals. A fence closes only on a line
+# containing the same marker, at least as long as its opener.
 _PROTECT_RE = re.compile(
-    r"```.*?```|~~~.*?~~~|`[^`\n]+`|^(?: {4}|\t)[^\n]*|https?://[^\s<>«»]+|www\.[^\s<>«»]+"
+    r"^ {0,3}(?P<bt>`{3,})(?!`)[^`\n]*(?=\n|\Z).*?(?:^ {0,3}(?P=bt)`*[ \t]*\r?$|\Z)"
+    r"|^ {0,3}(?P<tilde>~{3,})(?!~)[^\n]*(?=\n|\Z).*?(?:^ {0,3}(?P=tilde)~*[ \t]*\r?$|\Z)"
+    r"|^ {0,3}>[^\n]*(?:\n(?![ \t]*\r?$| {0,3}(?:[#>`~]|[-+*] |\d+[.)] ))[^\n]+)*"
+    r"|```.*?```|~~~.*?~~~|`[^`\n]+`|^(?: {4}|\t)[^\n]*|https?://[^\s<>«»]+|www\.[^\s<>«»]+"
     r"|(?<![\w.+-])[\w.+-]+@[\w-]+\.[\w.-]+",
     re.S | re.M,
 )
@@ -118,14 +123,29 @@ def _quote_ranges(text: str, detected: list[dict[str, Any]]) -> list[tuple[int, 
     return ranges
 
 
+def _prose_only(text: str, protected: list[dict[str, Any]]) -> str:
+    """Keep offsets and line breaks while excluding literals from surrounding prose checks."""
+    if not protected:
+        return text
+    parts: list[str] = []
+    pos = 0
+    for span in sorted(protected, key=lambda sp: sp["start"]):
+        start, end = max(span["start"], pos), span["end"]
+        if start < end:
+            parts.extend((text[pos:start], re.sub(r"[^\r\n]", "\x00", text[start:end])))
+            pos = end
+    return "".join([*parts, text[pos:]])
+
+
 class _Collector:
     def __init__(self, text: str, protected: list[dict[str, Any]], patch_checks: set[str], off: set[str],
                  quotes: list[tuple[int, int]]):
         self.text = text
-        self.protected = protected
+        self.protected = ProtectedRanges(protected)
         self.patch_checks = patch_checks
         self.off = off
-        self.near_letters = _near_tables(text)
+        self.prose = _prose_only(text, protected)
+        self.near_letters = _near_tables(self.prose)
         self.quotes = quotes
         self.quote_ends = [end for _, end in self.quotes]
         self.items: list[dict[str, Any]] = []
@@ -137,8 +157,7 @@ class _Collector:
         return before[i] if step < 0 else after[i]
 
     def _is_protected(self, start: int, end: int, after: str | None = None) -> bool:
-        return any(p["end"] > p["start"] and _touches(self.text, start, end, after, p["start"], p["end"])
-                   for p in self.protected)
+        return self.protected.touched(self.text, start, end, after) is not None
 
     def add(self, check: str, start: int, end: int, message: str, *, after: str | None = None,
             severity: str = "convention", action_class: str = "mechanical", force_flag: bool = False,
@@ -245,7 +264,7 @@ def _check_letters(c: _Collector) -> None:
 
 
 def _check_digits(c: _Collector) -> None:
-    text = c.text
+    text = c.prose
     for m in re.finditer(f"[{ARABIC_DIGITS}]+", text):
         c.add("M03", m.start(), m.end(), "رقم عربی (U+0660–U+0669) به‌جای رقم فارسی",
               after=m.group().translate(str.maketrans(ARABIC_DIGITS, PERSIAN_DIGITS)), force_flag=True)
@@ -320,17 +339,17 @@ def _check_spaces(c: _Collector) -> None:
         line = text[line_start: line_end if line_end != -1 else len(text)]
         verse_like = len(line) <= 90 and line.count("  ") == 1 and not re.search(r"[.!؟،؛:]", line)
         if m.end() - m.start() == 2 and not verse_like:
-            c.add("M06", m.start(), m.end(), "چند فاصلهٔ پیاپی", after=" ")
+            c.add("M06", m.start(), m.end(), "چند فاصلهٔ پیاپی", after=" ", rule_ids=["PUN-012"])
         else:
             c.add("M06", m.start(), m.end(), "چند فاصلهٔ پیاپی (شاید فاصلهٔ دو مصراع یا ستون‌بندی باشد)",
-                  after=" ", severity="advisory", force_flag=True)
+                  after=" ", severity="advisory", force_flag=True, rule_ids=["PUN-012"])
     for m in _UNIT_RE.finditer(text):
         c.add("M06", m.end(1), m.end(1), "میان عدد و واحد فاصله بگذارید (۵ کیلو)", after=" ",
               force_flag=True, severity="advisory", rule_ids=["TRM-001"])
     for m in re.finditer(r"(?<=\S)[ \t]+(?=\r?\n|$)", text):
         if m.group() == "  " and text[m.end(): m.end() + 1] in ("\n", "\r"):
             continue  # Markdown line break
-        c.add("M06", m.start(), m.end(), "فاصلهٔ اضافی در پایان سطر", after="")
+        c.add("M06", m.start(), m.end(), "فاصلهٔ اضافی در پایان سطر", after="", rule_ids=["PUN-012"])
 
 
 def _check_zwnj(c: _Collector) -> None:
@@ -364,33 +383,35 @@ def _check_affixes(c: _Collector) -> None:
     text = c.text
     for m in _MI_SPACE_RE.finditer(text):
         s = m.end(1)
-        c.add("M08", s, s + 1, f"«{m.group(1)}» با نیم‌فاصله به فعل می‌پیوندد", after=ZWNJ, action_class="contextual")
+        c.add("M08", s, s + 1, f"«{m.group(1)}» با نیم‌فاصله به فعل می‌پیوندد", after=ZWNJ,
+              action_class="contextual", rule_ids=["ORT-002"])
     for m in _MI_JOINED_RE.finditer(text):
         s = m.end(1)
         word = re.match(rf"[{L}]*", text[m.start():]).group()
         if word.startswith(_MI_NOUNS):
             continue
         c.add("M08", s, s, f"میان «{m.group(1)}» و فعل نیم‌فاصله لازم است", after=ZWNJ,
-              action_class="contextual", force_flag=True)
+              action_class="contextual", force_flag=True, rule_ids=["ORT-002"])
     for m in _HA_RE.finditer(text):
         s = m.end(1)
         after = "" if m.group(1) in NON_JOINING else ZWNJ
-        c.add("M08", s, s + 1, "نشانهٔ جمع «ها» با فاصلهٔ کامل از واژه جدا نمی‌شود", after=after, action_class="contextual")
+        c.add("M08", s, s + 1, "نشانهٔ جمع «ها» با فاصلهٔ کامل از واژه جدا نمی‌شود", after=after,
+              action_class="contextual", rule_ids=["ORT-003"])
     for m in re.finditer(rf"([A-Za-z]) (ها(?:ی(?:ی|م|ت|ش|مان|تان|شان)?)?)(?![{L}{ZWNJ}])", text):
         s = m.end(1)
         c.add("M08", s, s + 1, "نشانهٔ جمع «ها» پس از واژهٔ لاتین با نیم‌فاصله می‌آید (PDF‌ها)", after=ZWNJ,
-              action_class="contextual")
+              action_class="contextual", rule_ids=["ORT-003"])
     for m in _TARIN_RE.finditer(text):
         s = m.end(1)
         after = "" if m.group(1) in NON_JOINING else ZWNJ
         flag = m.group(2) == "تر"
         c.add("M08", s, s + 1, f"پسوند «{m.group(2)}» با نیم‌فاصله/بی‌فاصله نوشته می‌شود"
               + ("؛ اگر «تر» واژهٔ مستقل است تغییر ندهید" if flag else ""), after=after,
-              action_class="contextual", force_flag=flag, severity="advisory" if flag else "convention")
+              action_class="contextual", force_flag=flag, severity="advisory" if flag else "convention", rule_ids=["ORT-004"])
 
 
 def _check_marks(c: _Collector) -> None:
-    text = c.text
+    text = c.prose
     if re.search(f"[{L}]", text):
         for m in re.finditer('"', text):
             if _is_latin(c.letter_near(m.start() - 1, -1)) or _is_latin(c.letter_near(m.end(), 1)):
@@ -434,7 +455,7 @@ def _beside_mixed(text: str, i: int) -> bool:
 
 def _check_controls(c: _Collector) -> None:
     """M11, in tiers: overrides and unbalanced controls matter; marks and isolates in mixed text are normal."""
-    text = c.text
+    text = c.prose
     for para_m in re.finditer(r"[^\n]+", text):
         para, base = para_m.group(), para_m.start()
         stack: list[int] = []
@@ -482,7 +503,7 @@ def _check_controls(c: _Collector) -> None:
 
 
 def _check_hamza_he(c: _Collector) -> None:
-    text = c.text
+    text = c.prose
     for m in re.finditer("ۀ", text):
         c.add("M12", m.start(), m.end(), "«ۀ» (U+06C0) را با «ه» و همزهٔ بالا (U+0647 U+0654) بنویسید: «هٔ»؛ "
               "«ۀ» در یکسان‌سازی یونی‌کد به «ە» (حرف کردی) و همزه شکسته می‌شود و جست‌وجو را خراب می‌کند",
@@ -504,7 +525,7 @@ def _check_hamza_he(c: _Collector) -> None:
 
 
 def _check_brackets(c: _Collector) -> None:
-    text = c.text
+    text = c.prose
     stack: list[tuple[str, int]] = []
     closers = {v: k for k, v in _PAIRS.items()}
     for i, ch in enumerate(text):
@@ -545,7 +566,9 @@ def _check_variants(c: _Collector, corpus: Corpus) -> None:
             continue
         msg = f"واژهٔ چنداملایی؛ املای مرجّح {who}: " + "/ ".join(preferred)
         if notes.get(key):
-            msg += " — " + notes[key]
+            # Different source preferences are information for the editor.
+            c.add("M14", m.start(), m.end(), msg + " — " + notes[key], severity="advisory")
+            continue
         c.add("M14", m.start(), m.end(), msg,
               after=preferred[0] if len(preferred) == 1 else None,
               severity="convention" if who == "فرهنگستان" else "advisory", force_flag=True)
@@ -642,8 +665,8 @@ def _check_structures(c: _Collector, corpus: Corpus) -> None:
     for e, rx in _struct_patterns(corpus):
         need = e.get("per_paragraph", 1)
         seen: dict[int, int] = {}
-        for m in rx.finditer(c.text):
-            para = sum(1 for b in paras if b < m.start())
+        for m in rx.finditer(c.prose):
+            para = bisect_right(paras, m.start())
             seen[para] = seen.get(para, 0) + 1
             if seen[para] < need:
                 continue

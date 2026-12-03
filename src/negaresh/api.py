@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from . import SCHEMA_VERSION, __version__, mechanics, patches
 from .corpus import load
 from .search import search
-from .textutil import revision_of
+from .textutil import canonical_rule_id, revision_of
 
 MAX_TEXT = 12000
 ProfileId = Literal[
@@ -53,6 +53,8 @@ class Span(_Strict):
 
     @model_validator(mode="after")
     def _one_form(self) -> "Span":
+        if (self.start is None) != (self.end is None):
+            raise ValueError("start and end must be supplied together")
         offsets = self.start is not None and self.end is not None
         if offsets == (self.locator is not None) or (offsets and self.end < self.start):  # type: ignore[operator]
             raise ValueError("give exactly one of (start, end) or locator")
@@ -73,6 +75,8 @@ class Patch(_Strict):
 
     @model_validator(mode="after")
     def _one_form(self) -> "Patch":
+        if (self.start is None) != (self.end is None):
+            raise ValueError("start and end must be supplied together")
         offsets = self.start is not None and self.end is not None
         if offsets == (self.locator is not None):
             raise ValueError("give exactly one of (start, end) or locator")
@@ -90,24 +94,29 @@ class SearchRulesInput(_Strict):
 
 
 class GetRuleInput(_Strict):
-    rule_id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9._-]+$")
+    rule_id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9۰-۹٠-٩._-]+$")
 
 
 class GetProfileInput(_Strict):
     profile_id: ProfileId | None = None
 
 
-class CheckMechanicsInput(_Strict):
+class ProtectedSpansInput(_Strict):
+    protected_spans: list[Span] = Field(default_factory=list, max_length=256)
+
+
+class CheckMechanicsInput(ProtectedSpansInput):
     text: str = Field(min_length=1, max_length=MAX_TEXT)
     context: Context | None = None
-    protected_spans: list[Span] = Field(default_factory=list, max_length=256)
 
 
-class ValidatePatchesInput(_Strict):
+class ValidationContext(ProtectedSpansInput):
     text_revision: str = Field(pattern=r"^sha256:[0-9a-f]{64}(:spans:[0-9a-f]{64})?$")
+
+
+class ValidatePatchesInput(ValidationContext):
     original_text: str | None = Field(default=None, max_length=MAX_TEXT)
-    patches: list[Patch] = Field(min_length=1, max_length=256)
-    protected_spans: list[Span] = Field(default_factory=list, max_length=256)
+    patches: list[Patch] = Field(max_length=256, description="An empty list validates the original without edits.")
     include_revised_text: bool = True
 
 
@@ -136,12 +145,13 @@ def _summary(rule: dict[str, Any]) -> dict[str, Any]:
 def search_rules(args: SearchRulesInput) -> dict[str, Any]:
     profile = args.context.profile_id if args.context else None
     hits = search(args.query, category=args.category, profile_id=profile, limit=args.limit)
-    if not hits and args.context_text:
+    if not hits and args.context_text and canonical_rule_id(args.query) is None:
         hits = search(args.context_text, category=args.category, profile_id=profile, limit=args.limit)
     data = {
         "backend": "in_memory_scan",
         "results": [{**_summary(h["rule"]), "match_rationale": h["match_rationale"],
-                     "applies_to_profile": h["applies_to_profile"]} for h in hits],
+                     "applies_to_profile": h["applies_to_profile"],
+                     **({"matched_example": h["matched_example"]} if h.get("matched_example") else {})} for h in hits],
         "returned_count": len(hits),
         "coverage_note": "قاعده‌ای که بازیابی شده لزوماً بر متن شما صدق نمی‌کند؛ شرایط و استثناها را بخوانید. "
                          "نیافتن قاعده به معنای درست بودن عبارت نیست.",
@@ -151,9 +161,10 @@ def search_rules(args: SearchRulesInput) -> dict[str, Any]:
 
 def get_rule(args: GetRuleInput) -> dict[str, Any]:
     corpus = load()
-    rule = corpus.rule(args.rule_id)
+    rule_id = canonical_rule_id(args.rule_id) or args.rule_id
+    rule = corpus.rule(rule_id)
     if rule is None:
-        tomb = corpus.tombstones.get(args.rule_id)
+        tomb = corpus.tombstones.get(rule_id)
         return envelope("ok", {"tombstone": tomb}) if tomb else envelope("no_match", {"rule": None})
     sources = {e["source"]: corpus.sources.get(e["source"]) for e in rule.get("evidence", [])}
     return envelope("ok", {"rule": rule, "sources": sources})
@@ -268,7 +279,7 @@ def call(name: str, arguments: dict[str, Any] | None) -> tuple[dict[str, Any], b
         too_long = [d for d in details if d["problem"] == "string_too_long" and d["field"] in ("text", "original_text")]
         if too_long:
             env = _error("limit_exceeded", "text_too_long", f"The text is longer than {MAX_TEXT} code points.",
-                         "Split the text at paragraph borders and check each part separately.")
+                         "Use CLI check --chunked, or split outside quotations and code. Pass protected_spans for any split literal.")
         else:
             env = _error("invalid_input", "argument_validation", "Arguments rejected. Unknown or mistyped fields are not ignored.",
                          "Correct the listed fields and call again.")

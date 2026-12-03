@@ -81,10 +81,10 @@ def tool_definitions(chatgpt: bool = False) -> list[types.Tool]:
 
 
 def _rule_url(rule: dict[str, Any]) -> str:
-    return f"{REPO_URL}/blob/main/skills/negaresh/references/rules-{rule['category']}.md#{rule['id'].lower()}"
+    return f"{REPO_URL}/blob/v{__version__}/skills/negaresh/references/rules-{rule['category']}.md#{rule['id'].lower()}"
 
 
-def _rule_text(rule: dict[str, Any]) -> str:
+def _rule_text(rule: dict[str, Any], sources: dict[str, Any]) -> str:
     lines = [f"{rule['id']} {rule['title_fa']} ({rule['title_en']})",
              f"severity: {rule['severity']}; profiles: {', '.join(rule['profiles'])}", "", rule["guidance"]]
     for ex in rule.get("examples", []):
@@ -95,6 +95,9 @@ def _rule_text(rule: dict[str, Any]) -> str:
             lines.append(f"- {ex.get('right') or ex.get('ok', '')}{note}")
     for exc in rule.get("exceptions") or []:
         lines.append(f"* {exc}")
+    for evidence in rule.get("evidence", []):
+        source = sources.get(evidence["source"]) or {}
+        lines.append(f"{source.get('short') or evidence['source']}: {evidence['loc']}")
     return "\n".join(lines)
 
 
@@ -121,7 +124,7 @@ def _chatgpt_call(name: str, args: dict[str, Any]) -> types.CallToolResult:
     rule = None if err else (env.get("data") or {}).get("rule")
     if not rule:
         return _text_result({"error": f"no rule with id {rule_id}"}, is_error=True)
-    return _text_result({"id": rule["id"], "title": f"{rule['id']} {rule['title_fa']}", "text": _rule_text(rule),
+    return _text_result({"id": rule["id"], "title": f"{rule['id']} {rule['title_fa']}", "text": _rule_text(rule, env["data"]["sources"]),
                          "url": _rule_url(rule), "metadata": {"category": rule["category"], "severity": rule["severity"]}})
 
 

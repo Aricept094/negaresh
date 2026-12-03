@@ -47,6 +47,11 @@ def fold(text: str) -> str:
     return text.translate(_FOLD).lower()
 
 
+def canonical_rule_id(text: str) -> str | None:
+    candidate = fold(text).strip().upper()
+    return candidate if re.fullmatch(r"[A-Z]{3}-[0-9]{3}", candidate) else None
+
+
 def search_tokens(text: str) -> list[str]:
     """Tokens for matching. A half-space splits a word into its parts and the
     joined form is kept too, so «می‌رود», «می رود» and «میرود» can meet."""

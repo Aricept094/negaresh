@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import threading
+from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from contextvars import ContextVar
 from typing import Any
@@ -73,6 +74,36 @@ def _touches(original: str, start: int, end: int, after: str | None, sp_start: i
     return False
 
 
+class ProtectedRanges:
+    """Find an overlapping span or either adjacent boundary without scanning all spans."""
+
+    def __init__(self, spans: list[dict[str, Any]]):
+        self.starts: list[int] = []
+        self.furthest: list[dict[str, Any]] = []
+        self.by_start: dict[int, dict[str, Any]] = {}
+        self.by_end: dict[int, dict[str, Any]] = {}
+        for span in sorted(spans, key=lambda sp: sp["start"]):
+            left, right = span["start"], span["end"]
+            if left >= right:
+                continue
+            self.starts.append(left)
+            self.by_start[left] = self.by_end[right] = span
+            longest = self.furthest[-1] if self.furthest and self.furthest[-1]["end"] >= right else span
+            self.furthest.append(longest)
+
+    def touched(self, original: str, start: int, end: int, after: str | None = None) -> dict[str, Any] | None:
+        i = bisect_left(self.starts, end)
+        # Among spans starting before the edit ends, the one reaching furthest
+        # must overlap if any does. Exact edge contacts are checked separately.
+        if i and self.furthest[i - 1]["end"] > start:
+            return self.furthest[i - 1]
+        if after is not None:
+            for span in (self.by_end.get(start), self.by_start.get(end)):
+                if span and _touches(original, start, end, after, span["start"], span["end"]):
+                    return span
+        return None
+
+
 def resolve_locator(original: str, text: str, prefix: str = "", suffix: str = "") -> tuple[int, int] | list[int]:
     """Return (start, end) for exactly one match, else the list of candidate starts."""
     hits: list[int] = []
@@ -117,6 +148,7 @@ def validate(
     warnings: list[dict[str, Any]] = []
     resolved: list[dict[str, Any]] = []
     seen: set[str] = set()
+    boundaries = ProtectedRanges(protected)
     for p in patches:
         pid = p["patch_id"]
         if pid in seen:
@@ -144,18 +176,17 @@ def validate(
                 issues.append({"code": "before_mismatch", "patch_id": pid,
                                "found": original[start:end][:80]})
                 continue
-        for sp in protected:
-            if sp["end"] > sp["start"] and _touches(original, start, end, p["after"], sp["start"], sp["end"]):
-                issues.append({"code": "protected_span", "patch_id": pid, "span": sp})
-                break
-        else:
-            unknown = [r for r in p.get("rule_ids", []) if r not in known_rule_ids]
-            if unknown:
-                warnings.append({"code": "unknown_rule_id", "patch_id": pid, "rule_ids": unknown})
-            if not p.get("rule_ids"):
-                warnings.append({"code": "no_rule_evidence", "patch_id": pid})
-            resolved.append({**{k: p[k] for k in ("patch_id", "before", "after", "action_class", "explanation") if k in p},
-                             "rule_ids": p.get("rule_ids", []), "start": start, "end": end})
+        span = boundaries.touched(original, start, end, p["after"])
+        if span is not None:
+            issues.append({"code": "protected_span", "patch_id": pid, "span": span})
+            continue
+        unknown = [r for r in p.get("rule_ids", []) if r not in known_rule_ids]
+        if unknown:
+            warnings.append({"code": "unknown_rule_id", "patch_id": pid, "rule_ids": unknown})
+        if not p.get("rule_ids"):
+            warnings.append({"code": "no_rule_evidence", "patch_id": pid})
+        resolved.append({**{k: p[k] for k in ("patch_id", "before", "after", "action_class", "explanation") if k in p},
+                         "rule_ids": p.get("rule_ids", []), "start": start, "end": end})
     ordered = sorted(resolved, key=lambda r: (r["start"], r["end"]))
     for a, b in zip(ordered, ordered[1:]):
         if b["start"] < a["end"] or (a["start"] == b["start"] and a["end"] == b["end"]) or (
@@ -170,14 +201,33 @@ def validate(
     }
     if not valid:
         return out
-    text = original
-    for r in sorted(ordered, key=lambda r: r["start"], reverse=True):
-        text = text[: r["start"]] + r["after"] + text[r["end"]:]
-    lost = [original[sp["start"]:sp["end"]] for sp in protected
-            if sp["end"] > sp["start"] and original[sp["start"]:sp["end"]] not in text]
-    if lost:
-        out.update(valid=False, resolved_patches=[], issues=[{"code": "protected_text_changed", "spans": lost[:10]}])
-        return out
+    parts: list[str] = []
+    cursor = 0
+    for patch in ordered:
+        parts.extend((original[cursor:patch["start"]], patch["after"]))
+        cursor = patch["end"]
+    parts.append(original[cursor:])
+    text = "".join(parts)
+    # Map each protected occurrence to its actual position in the result. Two
+    # adjacent deletions can each leave a separator in the original yet jointly
+    # remove it. Only recheck edges that the patch set edited.
+    ends = [r["end"] for r in ordered]
+    starts = {r["start"] for r in ordered}
+    edited_ends = set(ends)
+    shifts = [0]
+    for r in ordered:
+        shifts.append(shifts[-1] + len(r["after"]) - len(r["before"]))
+    for sp in protected:
+        start, end = sp["start"], sp["end"]
+        if start == end:
+            continue
+        shift = shifts[bisect_right(ends, start)]
+        left, right = start + shift, end + shift
+        joined_left = start in edited_ends and left > 0 and not text[left - 1].isspace()
+        joined_right = end in starts and right < len(text) and not text[right].isspace()
+        if joined_left or joined_right or text[left:right] != original[start:end]:
+            out.update(valid=False, resolved_patches=[], issues=[{"code": "protected_span", "span": sp}])
+            return out
     if len(text) > max_total:
         out.update(valid=False, resolved_patches=[], issues=[{"code": "revised_text_too_long", "limit": max_total}])
         return out

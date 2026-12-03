@@ -124,7 +124,7 @@ uvx negaresh serve
 
 ### Claude Code (plugin)
 
-The plugin installs the skill. It starts no server: when a check is needed, the skill runs `uvx --from "negaresh>=0.4.5" negaresh check` or `… validate`, which exits as soon as it is done. The version floor makes uv fetch a CLI that includes the reviewed rule set and spelling corrections. In Claude Code:
+The plugin installs the skill. It starts no server: when a check is needed, the skill runs `uvx --from "negaresh>=0.4.6" negaresh check` or `… validate`, which exits as soon as it is done. The version floor makes uv fetch a CLI that includes the reviewed rule set and spelling corrections. In Claude Code:
 
 ```
 /plugin marketplace add Aricept094/negaresh
@@ -240,11 +240,15 @@ negaresh doctor
 negaresh check draft.txt --profile academic
 ```
 
+For names, quoted passages, or other protected text, pass `--protect spans.json` to `check`. The file contains a JSON list such as `[{"locator":{"text":"نام دقیق"},"kind":"name"}]`. Offsets and locators refer to the full input file. For a long document, add `--chunked`. Save the returned `document_revision` and `protected_spans`. Each item in `chunks` gives its original document offsets, exact `original_text`, and the usual `check` result with chunk-relative offsets. Use each item’s text and validation context together when validating its edits. Fragments of an oversized quote or code block are protected through validation.
+
 ```bash
 negaresh validate draft.txt patches.json --out revised.txt
 ```
 
 For edits saved after a check, put `text_revision` and `protected_spans` from its `data.validation_context` in `patches.json` alongside `patches`. A change anywhere in the draft then fails validation. A bare list validates against the file supplied at invocation.
+
+For a chunked document, use the same validate command with a JSON object containing the saved `document_revision`, `protected_spans` and a `chunks` list. For each chunk you edit, copy its `start`, `end`, and `check.validation_context` (as `validation_context`) and add a `patches` list containing the edits you reviewed. Omit untouched chunks. The command checks the whole document revision, validates the selected edits together, and writes the rebuilt document only after all checks pass.
 
 ```bash
 negaresh search "نیم‌فاصله می"
@@ -283,7 +287,7 @@ Each rule has a severity (`error`, `convention`, `advisory`) and an evidence cla
 
 Do not edit generated files: `src/negaresh/data/corpus.json`, `skills/negaresh/references/rules-*.md`, `docs/RULEBOOK.md`.
 
-To make the release files (wheel, skill zip, clean folder): `python tools/package.py`.
+Run `python tools/build.py --check` to verify the generated files. For a release, commit the intended changes, then run `python tools/package.py`. It builds the wheel and archives from the committed snapshot at `HEAD`.
 
 <!-- mcp-name: io.github.Aricept094/negaresh -->
 

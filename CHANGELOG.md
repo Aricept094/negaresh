@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.6
+
+- Validate whole-document edit plans across chunks. Preserve quoted material, Markdown code and user-marked spans, and replace the output file only after validation and a complete write.
+- Improve Persian rule search across writing profiles, add exact title and example lookup, and preserve the distinction between counting expressions and numeric ranges.
+- Add 28 examples showing when advisory rules call for leaving the text unchanged. The corpus contains 193 rules.
+- Build release archives from the committed snapshot and reject stale generated files.
+
 ## 0.4.5
 
 - Preserve checked revisions, user-protected spans and quoted text during editing.

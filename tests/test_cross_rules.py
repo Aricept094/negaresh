@@ -12,7 +12,7 @@ Checks:
   (a) no PATCH finding on any correct text
   (b) no SELF finding on any correct text
   (c) every CROSS finding is in ACCEPTED_CROSS, and every ACCEPTED_CROSS entry still fires
-  (d) every advisory rule has an "ok" example (known gap, xfail)
+  (d) every advisory rule has an "ok" example for the editor to leave unchanged
   (e) no correct text is identical to another rule's wrong text
 
 Cases that fail today are marked xfail with the reason; no assertion is weakened. The rules are read from
@@ -41,37 +41,20 @@ CONTEXTS = [None, *sorted(load().profiles)]
 ACCEPTED_CROSS = {
     # INT-006 is a change-report line whose before-form «می روم» is quoted on purpose. M08 flags only that
     # quoted form, as a flag: M08 is in no profile's patch set, so nothing is changed. The text flagged is
-    # the wrong form the report is about, not text the rules call correct. The same finding cites ORT-002,
-    # ORT-003 and ORT-004, since all three are M08 rules.
+    # the wrong form the report is about, not text the rules call correct. The finding cites the verb-prefix rule ORT-002.
     ("INT-006", "ORT-002", "M08", "«می روم» ← «می‌روم» (ORT-002)"),
-    ("INT-006", "ORT-003", "M08", "«می روم» ← «می‌روم» (ORT-002)"),
-    ("INT-006", "ORT-004", "M08", "«می روم» ← «می‌روم» (ORT-002)"),
 }
 
 # Real contradictions between a correct text and a cited rule (xfail until fixed): key -> reason.
 KNOWN_CROSS: dict[tuple[str, str, str, str], str] = {}
 
 # Correct texts that their own rule's check flags (SELF), xfail until fixed: (rule, text) -> reason.
-KNOWN_SELF: dict[tuple[str, str], str] = {
-    ("ORT-042", "آزوقه، غورباغه، قوتی"): (
-        "SELF: the ok example of ORT-042 is flagged by its own check M14 (flag only, never a patch). The rule's "
-        "guidance says M14 shows these Samiee forms and does not correct them, so the flag is intended, but a "
-        "text the rule accepts still triggers its own check. Needed: an M14 exemption for Samiee-listed forms, "
-        "or a different example."
-    ),
-}
+# ORT-042 explicitly calls for informing editors when Samiee and the Academy
+# prefer different spellings. Only a source note without a patch is expected.
+SOURCE_PREFERENCE_EXAMPLE = ("ORT-042", "آزوقه، غورباغه، قوتی")
 
 # Correct texts with a PATCH finding, xfail until fixed: (rule, text) -> reason. None currently.
 KNOWN_PATCH: dict[tuple[str, str], str] = {}
-
-# Advisory rules with no "ok" example at the time of writing (documented gap for check d).
-ADVISORY_WITHOUT_OK = (
-    "DSC-001", "DSC-002", "DSC-003", "GRM-024", "GRM-026", "GRM-035", "GRM-039", "ORT-043", "PUN-002",
-    "PUN-004", "PUN-005", "PUN-006", "PUN-008", "PUN-013", "PUN-014", "PUN-015", "PUN-018", "STY-002",
-    "STY-005", "STY-009", "STY-010", "STY-018", "STY-019", "TRM-006", "USG-002", "USG-012", "USG-016",
-    "USG-019", "USG-021",
-)
-
 
 def _correct_texts() -> list[tuple[str, str, str]]:
     """(rule id, text, test id) for every right alternative and every ok text, in rule order."""
@@ -137,9 +120,20 @@ def test_a_no_automatic_patch_on_correct_text(rid, text):
     assert not hits, hits
 
 
-@pytest.mark.parametrize("rid,text", _params(KNOWN_SELF))
+@pytest.mark.parametrize("rid,text", _params({}))
 def test_b_no_self_flag_on_correct_text(rid, text):
     hits = [_describe(p, f) for cls, _cited, _check, _action, p, f in _classified(rid, text) if cls == "SELF"]
+    if (rid, text) == SOURCE_PREFERENCE_EXAMPLE:
+        expected = set(text.split("، "))
+        for profile in CONTEXTS:
+            findings = [f for p, f in _findings(text) if p == (profile or "none") and "ORT-042" in f["rule_ids"]]
+            if profile and "M14" in load().profiles[profile]["mechanics"].get("off", []):
+                assert not findings
+                continue
+            assert {f["text"] for f in findings} == expected
+            assert all(f["check"] == "M14" and f["action"] == "flag" and f["severity"] == "advisory"
+                       and f["candidate_patch"] is None for f in findings)
+        return
     assert not hits, hits
 
 
@@ -163,11 +157,6 @@ def test_c_known_cross_contradiction_is_fixed(key):
     assert key not in _cross_found(), KNOWN_CROSS[key]
 
 
-@pytest.mark.xfail(
-    strict=False,
-    reason=f"{len(ADVISORY_WITHOUT_OK)} advisory rules have no ok example (documented gap, not a contradiction): "
-           + ", ".join(ADVISORY_WITHOUT_OK),
-)
 def test_d_every_advisory_rule_has_an_ok_example():
     missing = sorted(r["id"] for r in load().rules.values()
                      if r["severity"] == "advisory" and not any("ok" in ex for ex in r["examples"]))
