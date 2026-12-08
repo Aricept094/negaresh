@@ -80,12 +80,27 @@ COUNTER_AND_EXCEPTION_QUESTIONS = [
 ]
 
 
+EDITORIAL_INTEGRITY_QUESTIONS = [
+    ("professional", "INT-006", "برای تحویل نسخهٔ نهایی، کدام اصلاح‌ها را باید به سفارش‌دهنده توضیح بدهم؟"),
+    ("academic", "INT-006", "استاد می‌خواهد بداند چرا عبارت نتیجه‌گیری را عوض کرده‌ام. چه چیزهایی را ثبت کنم؟"),
+    ("literary", "INT-006", "چطور علت بازنویسی بخش‌هایی از داستان را به نویسنده نشان بدهم؟"),
+    ("professional", "INT-005", "مشتری فقط غلط‌گیری خواسته. می‌توانم متنش را از نو بنویسم؟"),
+    ("academic", "INT-001", "«در نمونهٔ ما» را حذف کنم تا نتیجه کلی‌تر به نظر برسد؟"),
+    ("professional", "INT-004", "شمارهٔ قرارداد در نقل سند باید همان بماند؟"),
+    ("journalistic", "INT-003", "غلط دستوری سخنران را در گیومه تصحیح کنم؟"),
+    ("technical_instructional", "GRM-051", "تأیید ناظر پیش از شروع لازم است. آیا هرجا تأیید گرفتیم اجازهٔ شروع داریم؟"),
+    ("professional", "INT-009", "دو شاهد زمان وقوع را متفاوت ذکر کرده‌اند؛ آیا تاریخ میانه‌ای بنویسم؟"),
+    ("literary", "STY-009", "نویسنده عمداً یک پرسش را سه بار برای تأکید آورده؛ کمش کنم؟"),
+]
+
+
 @pytest.mark.parametrize("questions,first,five", [
     ([("professional", rid, q) for rid, q in REVIEW_QUESTIONS], 9, 10),
-    ([("professional", rid, q) for rid, q in ADDITIONAL_QUESTIONS], 4, 5),
-    (REGISTER_QUESTIONS, 10, 15),
-    (PARAPHRASE_QUESTIONS, 13, 16),
-    (COUNTER_AND_EXCEPTION_QUESTIONS, 6, 7),
+    ([("professional", rid, q) for rid, q in ADDITIONAL_QUESTIONS], 5, 6),
+    (REGISTER_QUESTIONS, 11, 16),
+    (PARAPHRASE_QUESTIONS, 14, 16),
+    (COUNTER_AND_EXCEPTION_QUESTIONS, 7, 8),
+    (EDITORIAL_INTEGRITY_QUESTIONS, 7, 10),
 ])
 def test_question_retrieval(questions, first, five):
     ranks = {}
@@ -142,3 +157,85 @@ def test_example_lookup_preserves_literal_spacing_and_counterexample():
     assert result["id"] == "PUN-012" and result["match_rationale"] == "example"
     assert result["matched_example"]["wrong"] == "نامه   رسید."
     assert result["matched_example"]["right"] == "نامه رسید."
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("گفته‌اند بدون کارت ورود ممنوع است. آیا هر کسی کارت دارد حتماً حق ورود دارد؟", "GRM-051"),
+    ("اگر قرارداد می‌گوید فقط به شرط پرداخت بررسی می‌کنیم، می‌توان نوشت پرداخت به‌تنهایی نتیجه را قطعی می‌کند؟", "GRM-051"),
+    ("گفته‌اند درخواست بدون مهر ثبت نمی‌شود. از کجا معلوم درخواست مهرشده ثبت شود؟", "GRM-051"),
+    ("تا وقتی برف می‌آید جاده بسته است؛ این تا شرط است یا زمان؟", "GRM-044"),
+])
+def test_prerequisite_and_temporal_clause_retrieval(query, expected):
+    env, error = api.call("search_rules", {"query": query, "context": {"profile_id": "professional"}, "limit": 3})
+    assert not error
+    ids = [rule["id"] for rule in env["data"]["results"]]
+    assert expected in ids
+    if expected == "GRM-044":
+        assert ids[0] == expected
+
+
+@pytest.mark.parametrize("query", [
+    "چه فرقی میان نقل‌قول مستقیم و بازگویی هست؟",
+    "چه فرقی میان «نقل   قول مستقیم» و بازگویی هست؟",
+])
+def test_phrase_matches_across_written_separators(query):
+    env, _ = api.call("search_rules", {"query": query})
+    first = env["data"]["results"][0]
+    assert first["id"] == "INT-003" and first["match_rationale"] == "normalized"
+
+
+@pytest.mark.parametrize("query,rule_id", [("گیومه‌بندی", "PUN-007"), ("عدد. و معدود", "GRM-019")])
+def test_partial_word_and_cross_sentence_matches_stay_lexical(query, rule_id):
+    env, _ = api.call("search_rules", {"query": query})
+    hit = next(r for r in env["data"]["results"] if r["id"] == rule_id)
+    assert hit["match_rationale"] == "lexical"
+
+
+@pytest.mark.parametrize("query,context,rule_id", [
+    ("نشانه گذاری", "نامه   رسید.", "PUN-012"),
+    ("دستور", "پنج کتاب‌ها", "GRM-019"),
+    ("نشانه‌گذاری", "نخست; دوم", "PUN-003"),
+])
+def test_exact_example_in_context_focuses_a_broad_search(query, context, rule_id):
+    plain, _ = api.call("search_rules", {"query": query, "limit": 1})
+    contextual, _ = api.call("search_rules", {"query": query, "context_text": context, "limit": 1})
+    assert plain["data"]["results"][0]["id"] != rule_id
+    first = contextual["data"]["results"][0]
+    assert first["id"] == rule_id
+    assert first["match_rationale"] == "context_example"
+    assert first["matched_example"]["wrong"] == context
+
+
+def test_context_adds_a_specific_rule_without_an_exact_example():
+    q = {"query": "نشانه گذاری", "category": "punctuation", "limit": 3}
+    context = "برای دو بخش جمله، اینجا نقطه بگذارم یا نقطه‌ویرگول؟"
+    plain, _ = api.call("search_rules", q)
+    contextual, _ = api.call("search_rules", {**q, "context_text": context})
+    assert "PUN-005" not in [r["id"] for r in plain["data"]["results"]]
+    result = contextual["data"]["results"]
+    assert "PUN-005" in [r["id"] for r in result]
+    assert all(r["category"] == "punctuation" for r in result)
+
+
+def test_context_keeps_explicit_rule_lookup_and_no_match_behavior():
+    for query in ("ORT-001", "نیم فاصله"):
+        plain, _ = api.call("search_rules", {"query": query, "limit": 1})
+        contextual, _ = api.call("search_rules", {"query": query, "context_text": "نخست; دوم", "limit": 1})
+        assert contextual["data"]["results"][0]["id"] == plain["data"]["results"][0]["id"]
+    fallback, _ = api.call("search_rules", {"query": "🧩", "context_text": "نامه   رسید.", "limit": 1})
+    assert fallback["data"]["results"][0]["id"] == "PUN-012"
+
+
+def test_cli_search_accepts_context():
+    import json
+    import subprocess
+    import sys
+
+    response = subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "search", "نشانه گذاری", "--context", "نامه   رسید.",
+         "--category", "punctuation", "--profile", "professional", "--limit", "1"],
+        capture_output=True, check=True,
+    )
+    results = json.loads(response.stdout)["data"]["results"]
+    assert [r["id"] for r in results] == ["PUN-012"]
+    assert results[0]["category"] == "punctuation" and results[0]["applies_to_profile"]

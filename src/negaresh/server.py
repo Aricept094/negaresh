@@ -40,8 +40,9 @@ _SEARCH_SCHEMA = {"type": "object", "required": ["query"],
 _FETCH_SCHEMA = {"type": "object", "required": ["id"],
                  "properties": {"id": {"type": "string", "description": "A rule id from search, such as STY-019"}}}
 INSTRUCTIONS = ("Persian writing rules and deterministic text checks for Iranian standard Persian. "
-                "Find rules with search_rules (or search) and read them with get_rule (or fetch); when editing a text, "
-                "use check_mechanics and validate_patches.")
+                "Find rules with search_rules and read them with get_rule. For a broad query, include the sentence "
+                "as context_text and set context.profile_id when you know the register. Use check_mechanics and "
+                "validate_patches when editing. The HTTP search and fetch tools also support simple rule lookup.")
 
 
 def _inline_refs(schema: dict[str, Any]) -> dict[str, Any]:

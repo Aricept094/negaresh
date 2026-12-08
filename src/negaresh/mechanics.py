@@ -8,14 +8,15 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 from typing import Any
 
 from .corpus import Corpus, load
+from .markdown import front_matter_end, protected_links
 from .patches import ProtectedRanges, checked_revision
 from .textutil import ARABIC_DIGITS, DIACRITICS, LETTER_CLASS, NON_JOINING, PERSIAN_DIGITS, ZWNJ, is_persian_letter
 
-MECHANICS_VERSION = "3"
+MECHANICS_VERSION = "4"
 MAX_FINDINGS = 200
 MAX_AUTO_PATCHES = 256  # validate_patches accepts at most 256 patches
 DEFAULT_PATCH_CHECKS = {"M01", "M02", "M06", "M07"}
@@ -23,11 +24,19 @@ DEFAULT_PATCH_CHECKS = {"M01", "M02", "M06", "M07"}
 L = LETTER_CLASS
 # Scan block openers before inline literals. A fence closes only on a line
 # containing the same marker, at least as long as its opener.
+_HTML_ATTRIBUTES = r"""(?:[^<>"']|"[^"]*"|'[^']*')*"""
+_HTML_MARKUP = (
+    rf"(?P<html_markup><!--.*?-->"
+    rf"|(?i:<(?P<html_literal>code|pre|script|style)(?=[\s>]){_HTML_ATTRIBUTES}(?<!/)>"
+    rf".*?</(?P=html_literal)\s*>)"
+    rf"|</?[A-Za-z][A-Za-z0-9:-]*(?=[\s/>]){_HTML_ATTRIBUTES}>)"
+)
 _PROTECT_RE = re.compile(
     r"^ {0,3}(?P<bt>`{3,})(?!`)[^`\n]*(?=\n|\Z).*?(?:^ {0,3}(?P=bt)`*[ \t]*\r?$|\Z)"
     r"|^ {0,3}(?P<tilde>~{3,})(?!~)[^\n]*(?=\n|\Z).*?(?:^ {0,3}(?P=tilde)~*[ \t]*\r?$|\Z)"
     r"|^ {0,3}>[^\n]*(?:\n(?![ \t]*\r?$| {0,3}(?:[#>`~]|[-+*] |\d+[.)] ))[^\n]+)*"
-    r"|```.*?```|~~~.*?~~~|`[^`\n]+`|^(?: {4}|\t)[^\n]*|https?://[^\s<>«»]+|www\.[^\s<>«»]+"
+    rf"|{_HTML_MARKUP}"
+    r"|~~~.*?~~~|(?<!`)(?P<ticks>`+)(?!`)(?:(?!\n[ \t\r]*\n).)+?(?<!`)(?P=ticks)(?!`)|^(?: {4}|\t)[^\n]*|https?://[^\s<>«»]+|www\.[^\s<>«»]+"
     r"|(?<![\w.+-])[\w.+-]+@[\w-]+\.[\w.-]+",
     re.S | re.M,
 )
@@ -76,7 +85,17 @@ _FOREIGN_LETTERS = {
 _UNITS = ("کیلوگرم کیلومتر کیلووات کیلو میلی\u200cمتر میلی\u200cگرم میلی\u200cلیتر سانتی\u200cمتر سانت متر گرم لیتر "
           "تن ساعت دقیقه ثانیه روز هفته ماه سال درصد تومان ریال دلار یورو نفر برابر مورد عدد").split()
 _UNIT_RE = re.compile(rf"([{PERSIAN_DIGITS}])(?=(?:{'|'.join(_UNITS)})(?![{L}{ZWNJ}]))")
-_NUM_SEP_RE = re.compile(rf"[{PERSIAN_DIGITS}]+(?:[,.،][{PERSIAN_DIGITS}]+)+")
+_ASCII_DIGITS = "0123456789"
+_DECIMAL_DIGITS = PERSIAN_DIGITS + ARABIC_DIGITS + _ASCII_DIGITS
+_NUMBER_TOKEN = re.compile(rf"[{_DECIMAL_DIGITS}]+(?:[,.،٫٬][{_DECIMAL_DIGITS}]+)*")
+_ARABIC_TO_PERSIAN = str.maketrans(ARABIC_DIGITS, PERSIAN_DIGITS)
+_LATIN_PERCENT = re.compile(r" *%")
+_SPACED_DOTS = re.compile(r"[ \t]*\.")
+_NUMERIC_LABEL = re.compile(
+    r"(?<!\w)(?:تاریخ|نسخه|ویرایش|فصل|بخش|جدول|شکل|بند|ماده|"
+    r"شماره(?:[ٔ‌ی]*[ \t]+(?:سند|پرونده|قرارداد|مرجع|مدرک))?)[ٔ‌ی]*[ \t]*:?[ \t]*$"
+)
+_NUM_MARKS = str.maketrans({",": "٬", "،": "٬"})
 _BIDI_EMBED = "\u202A\u202B\u202D\u202E"
 _BIDI_ISOLATE = "\u2066\u2067\u2068"
 _AR_ONLY = re.compile("[ةىأإ\u064B-\u0652]|(?<![\u0622-\u06CC])ال(?=[\u0622-\u06CC])")
@@ -85,13 +104,41 @@ _PAIRS = {"(": ")", "«": "»", "[": "]", "{": "}"}
 
 
 def detect_protected(text: str) -> list[dict[str, Any]]:
-    return [{"start": m.start(), "end": m.end(), "kind": "auto"} for m in _PROTECT_RE.finditer(text)]
+    metadata_end = front_matter_end(text)
+    spans = [(m.start(), m.end(), "html_markup" if m.group("html_markup") else "auto")
+             for m in _PROTECT_RE.finditer(text, metadata_end)]
+    if metadata_end:
+        spans.insert(0, (0, metadata_end, "markdown_metadata"))
+    links = protected_links(text, [(a, b) for a, b, _ in spans])
+    merged: list[tuple[int, int, str]] = []
+    spans.extend((a, b, "markdown_link") for a, b in links)
+    for start, end, kind in sorted(spans):
+        if merged and start < merged[-1][1]:
+            left, right, previous_kind = merged[-1]
+            merged[-1] = left, max(end, right), kind if kind == "markdown_link" else previous_kind
+        else:
+            merged.append((start, end, kind))
+    return [{"start": start, "end": end, "kind": kind} for start, end, kind in merged]
 
 
-def _quote_ranges(text: str, detected: list[dict[str, Any]]) -> list[tuple[int, int]]:
-    """Outermost quotations in logical order. An unclosed quote extends to the end."""
+def _escaped_double_quote(text: str, pos: int) -> bool:
+    start = pos
+    while start > 0 and text[start - 1] == "\\":
+        start -= 1
+    return (pos - start) % 2 == 1
+
+
+def _is_measurement_mark(text: str, pos: int) -> bool:
+    return pos > 0 and text[pos] == '"' and text[pos - 1].isdecimal()
+
+
+def _scan_quotes(
+    text: str, detected: list[dict[str, Any]],
+) -> tuple[list[tuple[int, int]], dict[int, tuple[int, int | None]]]:
+    """Return outer ranges and a map from each paired mark to its partner and parent opener."""
     closers = {"«": "»", "“": "”", "‘": "’", '"': '"'}
-    stack: list[str] = []
+    stack: list[tuple[str, int]] = []
+    pairs: dict[int, tuple[int, int | None]] = {}
     ranges: list[tuple[int, int]] = []
     spans = []
     for sp in detected:
@@ -102,25 +149,31 @@ def _quote_ranges(text: str, detected: list[dict[str, Any]]) -> list[tuple[int, 
                 right -= 1
         spans.append((left, right))
     span_index = 0
-    start = 0
     for i, ch in enumerate(text):
         while span_index < len(spans) and spans[span_index][1] <= i:
             span_index += 1
         if span_index < len(spans) and spans[span_index][0] <= i:
             continue
+        if ch == '"' and _escaped_double_quote(text, i):
+            continue
         if ch == "’" and i and i + 1 < len(text) and text[i - 1].isalpha() and text[i + 1].isalpha():
             continue
-        if stack and ch == stack[-1]:
-            stack.pop()
-            if not stack:
+        if stack and ch == stack[-1][0]:
+            _, start = stack.pop()
+            parent = stack[-1][1] if stack else None
+            pairs[start] = i, parent
+            pairs[i] = start, parent
+            if parent is None:
                 ranges.append((start, i + 1))
-        elif ch in closers:
-            if not stack:
-                start = i
-            stack.append(closers[ch])
+        elif ch in closers and not _is_measurement_mark(text, i):
+            stack.append((closers[ch], i))
     if stack:
-        ranges.append((start, len(text)))
-    return ranges
+        ranges.append((stack[0][1], len(text)))
+    return ranges, pairs
+
+
+def _quote_ranges(text: str, detected: list[dict[str, Any]]) -> list[tuple[int, int]]:
+    return _scan_quotes(text, detected)[0]
 
 
 def _prose_only(text: str, protected: list[dict[str, Any]]) -> str:
@@ -145,7 +198,7 @@ class _Collector:
         self.patch_checks = patch_checks
         self.off = off
         self.prose = _prose_only(text, protected)
-        self.near_letters = _near_tables(self.prose)
+        self.near_letters: tuple[list[str], list[str]] | None = None
         self.quotes = quotes
         self.quote_ends = [end for _, end in self.quotes]
         self.items: list[dict[str, Any]] = []
@@ -153,6 +206,8 @@ class _Collector:
     def letter_near(self, i: int, step: int) -> str:
         if not 0 <= i < len(self.text):
             return ""
+        if self.near_letters is None:
+            self.near_letters = _near_tables(self.prose)
         before, after = self.near_letters
         return before[i] if step < 0 else after[i]
 
@@ -224,7 +279,18 @@ def _looks_arabic(segment: str) -> bool:
 def _check_letters(c: _Collector) -> None:
     text = c.text
     arabic_seen: dict[tuple[int, int], bool] = {}
+    composed_bases = set()
+    for m in re.finditer("[\u0621-\u06FF][\u064B-\u065F\u0670]+", text):
+        run = m[0]
+        nfc = unicodedata.normalize("NFC", run)
+        if run[0].isalpha() and nfc != run:
+            if nfc[0] != run[0]:
+                composed_bases.add(m.start())
+            c.add("M02", m.start(), m.end(),
+                  f"صورت یکسان‌شدهٔ حرف و نشانه‌های آن «{nfc}» است (NFC)", after=nfc)
     for m in re.finditer("[يكى]", text):
+        if m.start() in composed_bases:
+            continue  # these letters participate in a different NFC letter
         ch = m.group()
         target = {"ي": "ی", "ك": "ک", "ى": "ی"}[ch]
         s, e, quoted = _segment_bounds(text, m.start())
@@ -243,57 +309,97 @@ def _check_letters(c: _Collector) -> None:
         msg = f"حرف «{ch}» (U+{ord(ch):04X}) از الفبای زبان دیگری است (اردو، کردی، ...) و در فارسی به کار نمی‌رود"
         c.add("M01", m.start(), m.end(), msg + (f"؛ صورت فارسی: «{target}»" if target else ""),
               after=target, force_flag=True)
-    for m in re.finditer("[\u0621-\u06FF][\u064B-\u065F\u0670]+", text):
-        run = m.group()
-        nfc = unicodedata.normalize("NFC", run)
-        if len(nfc) < len(run):
-            c.add("M02", m.start(), m.end(),
-                  f"حرف و نشانه جدا ذخیره شده‌اند؛ صورت یکپارچه «{nfc}» است (یکسان‌سازی NFC)", after=nfc)
     for m in re.finditer("[\uFB50-\uFDFF\uFE70-\uFEFC]+", text):
         run = m.group()
-        if all(ch in "\uFD3E\uFD3F" for ch in run):
+        normalized = unicodedata.normalize("NFKC", run)
+        if normalized == run:
             continue
-        single = all("\uFB50" <= ch <= "\uFBFF" or "\uFE80" <= ch <= "\uFEFC" for ch in run)
-        if single:
+        forms = [unicodedata.normalize("NFKC", ch) for ch in run]
+        plain_letters = all(
+            (ch != form and len(form) == 1 and form.isalpha()) or "\uFEF5" <= ch <= "\uFEFC"
+            for ch, form in zip(run, forms)
+        )
+        if plain_letters:
             c.add("M02", m.start(), m.end(), "نویسهٔ شکل نمایشی (Presentation Form) به‌جای حرف اصلی",
-                  after=unicodedata.normalize("NFKC", run))
+                  after=normalized)
         else:
             c.add("M02", m.start(), m.end(),
                   "نویسهٔ ترکیبی یا نمادین (مانند ﷺ، ﷼ یا حرکت جدا)؛ اگر عمدی است تغییر ندهید",
-                  after=unicodedata.normalize("NFKC", run), severity="advisory", force_flag=True)
+                  after=normalized, severity="advisory", force_flag=True)
+
+
+def _numeric_separators(run: str) -> str | None:
+    """Return a value-preserving spelling for a documented number pattern."""
+    groups = re.split(r"[,.،٫٬]", run)
+    if len(groups[0]) > 1 and groups[0].startswith("۰"):
+        return None  # may be an identifier
+    decimal = "٫" if "٫" in run else "." if run.count(".") == 1 else None
+    if decimal:
+        if run.count(decimal) != 1:
+            return None
+        integer, fraction = run.split(decimal)
+        if not fraction.isdecimal():
+            return None
+        if decimal == "." and integer.isdecimal() and len(fraction) == 3:
+            return None  # ۱.۲۳۴ may have either a decimal or a group separator
+    else:
+        integer, fraction = run, ""
+    parts = re.split(r"[,.،٬]", integer)
+    if len(parts) > 1 and (len(parts[0]) > 3 or any(len(part) != 3 for part in parts[1:])):
+        return None
+    if "." in integer:
+        return None  # multiple dots may be an edition, date, or component number
+    converted = integer.translate(_NUM_MARKS)
+    return converted + ("٫" + fraction if fraction else "")
 
 
 def _check_digits(c: _Collector) -> None:
     text = c.prose
-    for m in re.finditer(f"[{ARABIC_DIGITS}]+", text):
-        c.add("M03", m.start(), m.end(), "رقم عربی (U+0660–U+0669) به‌جای رقم فارسی",
-              after=m.group().translate(str.maketrans(ARABIC_DIGITS, PERSIAN_DIGITS)), force_flag=True)
-    has_fa = re.search(f"[{PERSIAN_DIGITS}]", text)
-    latin = [m for m in re.finditer(r"(?<![A-Za-z0-9_./:-])[0-9]+(?![A-Za-z0-9_/-])", text)
-             if not _is_latin(c.letter_near(m.start() - 1, -1))]
-    if has_fa and latin:
-        m = latin[0]
-        c.add("M03", m.start(), m.end(), "آمیختگی رقم فارسی و لاتین در یک متن؛ یک‌دست کنید", severity="advisory")
-    for m in _NUM_SEP_RE.finditer(text):
-        run = m.group()
-        seps = re.findall(r"[,.،]", run)
-        groups = re.split(r"[,.،]", run)
-        if len(seps) > 1 and not all(len(g) == 3 for g in groups[1:]):
-            continue  # a date or version number such as ۱۴۰۳.۰۵.۱۲
-        if all(len(g) == 3 for g in groups[1:]) and (len(seps) > 1 or seps[0] in ",،"):
-            fixed = re.sub(r"[,.،]", "٬", run)
-            c.add("M03", m.start(), m.end(), f"جداکنندهٔ هزارگان لاتین در عدد فارسی؛ «٬» (U+066C) بنویسید: {fixed}",
-                  after=fixed, force_flag=True, rule_ids=["PUN-003"])
-        elif len(seps) == 1 and seps[0] == "." and len(groups[1]) != 3:
-            fixed = run.replace(".", "٫")
-            c.add("M03", m.start(), m.end(), f"ممیز لاتین در عدد فارسی؛ «٫» (U+066B) بنویسید: {fixed}",
-                  after=fixed, force_flag=True, rule_ids=["PUN-003"])
-        else:
+    latin = None
+    has_fa = False
+    for m in _NUMBER_TOKEN.finditer(text):
+        run = m[0]
+        before = text[max(0, m.start() - 48):m.start()]
+        after = text[m.end():m.end() + 2]
+        if (re.search(r"[A-Za-z_]$", before) or re.match(r"[A-Za-z_]", after) or _NUMERIC_LABEL.search(before)
+                or re.search(rf"[{_DECIMAL_DIGITS}][/:–-]$", before)
+                or re.match(rf"[/:–-][{_DECIMAL_DIGITS}]", after)):
+            continue  # a technical label, date component or machine-formatted value
+        scripts = sum(any(ch in digits for ch in run) for digits in (_ASCII_DIGITS, PERSIAN_DIGITS, ARABIC_DIGITS))
+        if scripts > 1:
+            c.add("M03", m.start(), m.end(), "رقم‌های این عدد از چند شیوه‌اند؛ صورت اصلی را بررسی و رقم‌ها را یک‌دست کنید",
+                  severity="advisory", rule_ids=["PUN-010"])
+            continue
+        if run[0] in ARABIC_DIGITS:
+            c.add("M03", m.start(), m.end(), "رقم عربی (U+0660–U+0669) به‌جای رقم فارسی",
+                  after=run.translate(_ARABIC_TO_PERSIAN), force_flag=True, rule_ids=["PUN-010"])
+            continue
+        if run[0] in _ASCII_DIGITS:
+            if latin is None and not _is_latin(c.letter_near(m.start() - 1, -1)):
+                latin = m
+            continue
+        has_fa = True
+        percent = _LATIN_PERCENT.match(text, m.end())
+        if percent:
+            c.add("M03", percent.start(), percent.end(), "نشانهٔ درصد لاتین «%» با رقم فارسی؛ «٪» بی‌فاصله پس از رقم",
+                  after="٪", rule_ids=["PUN-003"])
+        if run.isdecimal():
+            continue
+        if run.count(".") > 1 and not any(ch in ",،٬٫" for ch in run):
+            continue  # dotted dates, versions and section numbers
+        fixed = _numeric_separators(run)
+        if fixed == run:
+            continue
+        if fixed is None:
             c.add("M03", m.start(), m.end(),
-                  "نقطه یا ویرگول لاتین در عدد فارسی؛ اعشار با «٫» و هزارگان با «٬» نوشته می‌شود", severity="advisory",
-                  rule_ids=["PUN-003"])
-    for m in re.finditer(rf"(?<=[{PERSIAN_DIGITS}])( *)%", text):
-        c.add("M03", m.start(), m.end(), "نشانهٔ درصد لاتین «%» با رقم فارسی؛ «٪» بی‌فاصله پس از رقم", after="٪", rule_ids=["PUN-003"])
+                  "جداکننده‌های این عدد مبهم‌اند؛ مقدار اصلی را پیش از تغییر بررسی کنید",
+                  severity="advisory", rule_ids=["PUN-003"])
+        else:
+            c.add("M03", m.start(), m.end(), f"نشانه‌گذاری عدد فارسی را یک‌دست کنید: {fixed}",
+                  after=fixed, force_flag=True, rule_ids=["PUN-003"])
+    if has_fa and latin is not None:
+        c.add("M03", latin.start(), latin.end(), "رقم فارسی و لاتین در متن؛ شیوهٔ رقم‌نویسی را یک‌دست کنید",
+              severity="advisory", rule_ids=["PUN-010"])
     for m in re.finditer(rf"(?<![{PERSIAN_DIGITS}0-9\w\u200E])[-\u2212](?=[{PERSIAN_DIGITS}])", text):
         c.add("M03", m.start(), m.end(),
               "نشانهٔ منفی پیش از رقم فارسی در متن راست‌به‌چپ سمت راستِ عدد نمایش داده می‌شود؛ "
@@ -303,25 +409,33 @@ def _check_digits(c: _Collector) -> None:
 
 def _check_punct(c: _Collector) -> None:
     text = c.text
-    for m in re.finditer(r"(?<=\S)([ \t]+)([،؛:.؟!])", text):
-        nxt = text[m.end(): m.end() + 1]
-        if m.group(2) == "." and (nxt == "." or text[m.start() - 1] == "."):
-            continue
-        if m.group(2) == ":" and not is_persian_letter(text[m.start() - 1]):
-            continue
-        if nxt and (nxt.isalnum() or nxt in "()"):
-            continue
-        if m.group(2) == "." and text[m.end():].lstrip(" ").startswith("."):
-            continue  # spaced dots «. . .»
-        if text[m.start() - 1] in ".…،؛:؟!«(":
-            continue  # spaced dots, «... ؟», or a mark cited after another mark
-        c.add("M04", m.start(1), m.end(1), f"فاصله پیش از «{m.group(2)}»", after="")
+    for m in re.finditer(r"(?<=\S)([ \t]*)([،؛:.؟!])", text):
+        space, mark = m.groups()
+        start, end = m.span()
+        prev, nxt = text[start - 1], text[end:end + 1]
+        if prev in ".…،؛:؟!«(" or (mark == "." and _SPACED_DOTS.match(text, end)):
+            continue  # cited punctuation or spaced ellipses
+        if mark == ":" and not is_persian_letter(prev):
+            continue  # clock times and verse references have their own rules
+        if prev.isdecimal() and nxt.isdecimal():
+            continue  # may be a decimal, grouping separator or date
+        if mark == ".":
+            # Leave initials and compact abbreviations alone. To infer a
+            # sentence break without spacing, require Persian words on both sides.
+            left = text[max(0, start - 2):start]
+            right = text[end:end + 2]
+            missing_after = len(left) == len(right) == 2 and all(is_persian_letter(ch) for ch in left + right)
+        else:
+            missing_after = is_persian_letter(nxt) or (mark == ":" and nxt == "«")
+        if missing_after:
+            c.add("M04", start, end, f"«{mark}» به واژهٔ پیشین می‌چسبد و پس از آن فاصله می‌آید",
+                  after=mark + " ", force_flag=mark == ".", rule_ids=["PUN-001"])
+        elif space and not (nxt.isalnum() or (nxt and nxt in "()")):
+            c.add("M04", start, m.end(1), f"فاصله پیش از «{mark}»", after="", rule_ids=["PUN-001"])
     for m in re.finditer(rf"(?<=[{PERSIAN_DIGITS}])([ \t]+)(?=٪)", text):
         c.add("M04", m.start(), m.end(), "فاصله پیش از «٪»؛ نشانهٔ درصد بی‌فاصله پس از رقم می‌آید", after="",
               rule_ids=["PUN-003"])
-    for m in re.finditer(rf"([،؛؟])(?=[{L}])", text):
-        c.add("M04", m.start(), m.end(), f"پس از «{m.group()}» فاصله لازم است", after=m.group() + " ")
-    for m in re.finditer(rf"(?<=[{L}{ZWNJ}{DIACRITICS}])([ \t]?)([,;?])", text):
+    for m in re.finditer(rf"(?<=[{L}{ZWNJ}{DIACRITICS}])([ \t]*)([,;?])", text):
         ch = m.group(2)
         nxt = text[m.end(): m.end() + 1]
         if ch == "," and nxt.isdigit():
@@ -333,7 +447,10 @@ def _check_punct(c: _Collector) -> None:
 
 def _check_spaces(c: _Collector) -> None:
     text = c.text
+    punctuation_edits = {f["start"] for f in c.items if f["check"] in {"M04", "M05"} and f["action"] == "patch"}
     for m in re.finditer(r"(?<=[^\s|]) {2,}(?=[^\s|])", text):
+        if m.start() in punctuation_edits:
+            continue  # the punctuation patch already fixes these spaces
         line_start = text.rfind("\n", 0, m.start()) + 1
         line_end = text.find("\n", m.end())
         line = text[line_start: line_end if line_end != -1 else len(text)]
@@ -352,31 +469,39 @@ def _check_spaces(c: _Collector) -> None:
         c.add("M06", m.start(), m.end(), "فاصلهٔ اضافی در پایان سطر", after="", rule_ids=["PUN-012"])
 
 
+def _other_script_neighbor(ch: str, adjacent: str) -> bool:
+    if not ch or "ARABIC" in unicodedata.name(ch, ""):
+        return False
+    if ch.isascii() and is_persian_letter(adjacent):
+        return False
+    return ch.isalpha() or unicodedata.category(ch)[0] in {"M", "S"}
+
+
 def _check_zwnj(c: _Collector) -> None:
     text = c.text
-    for m in re.finditer(f"{ZWNJ}{{2,}}", text):
-        c.add("M07", m.start(), m.end(), "نیم‌فاصلهٔ تکراری", after=ZWNJ)
-    for m in re.finditer(ZWNJ, text):
-        i = m.start()
-        prev, nxt = text[i - 1: i] if i else "", text[i + 1: i + 2]
-        if prev == ZWNJ or nxt == ZWNJ:
+    for m in re.finditer(f"{ZWNJ}+", text):
+        start, end = m.span()
+        prev, nxt = text[start - 1:start], text[end:end + 1]
+        # Other scripts also use joiners. A Latin base followed by a Persian
+        # suffix (PDF‌ها) is the common mixed-script Persian exception.
+        if any(_other_script_neighbor(ch, adjacent) for ch, adjacent in ((prev, nxt), (nxt, prev))):
             continue
-        if any(ch and ord(ch) > 0x7F and "ARABIC" not in unicodedata.name(ch, "") for ch in (prev, nxt)):
-            continue  # another script (e.g. Devanagari) uses ZWNJ for its own shaping
-        gap = _ZWNJ_SPACE_SUFFIX_RE.match(text, i + 1) if prev and is_persian_letter(prev) else None
+        gap = _ZWNJ_SPACE_SUFFIX_RE.match(text, end) if prev and is_persian_letter(prev) else None
         if gap:
-            c.add("M07", i, gap.end(1),
+            c.add("M07", start, gap.end(1),
                   f"نیم‌فاصله و فاصله پیش از «{gap.group(2)}»؛ پسوند با نیم‌فاصله یا بی‌فاصله به واژه می‌پیوندد",
                   after="" if prev in NON_JOINING else ZWNJ, action_class="contextual", force_flag=True)
             continue
         if not prev or not nxt or prev.isspace() or nxt.isspace() or not (
             is_persian_letter(nxt) or nxt.isalnum()
         ) or not (is_persian_letter(prev) or prev.isalnum() or re.match(f"[{DIACRITICS}]", prev)):
-            c.add("M07", i, i + 1, "نیم‌فاصله در جایی که اثری ندارد (کنار فاصله، نشانه یا لبهٔ واژه)", after="")
+            c.add("M07", start, end, "نیم‌فاصله در جایی که اثری ندارد (کنار فاصله، نشانه یا لبهٔ واژه)", after="")
         elif prev in NON_JOINING:
-            c.add("M07", i, i + 1,
+            c.add("M07", start, end,
                   f"نیم‌فاصله پس از حرف منفصل «{prev}» لازم نیست (بی‌فاصله)", after="",
                   severity="advisory", force_flag=True)
+        elif end - start > 1:
+            c.add("M07", start, end, "نیم‌فاصلهٔ تکراری", after=ZWNJ)
 
 
 def _check_affixes(c: _Collector) -> None:
@@ -410,33 +535,46 @@ def _check_affixes(c: _Collector) -> None:
               action_class="contextual", force_flag=flag, severity="advisory" if flag else "convention", rule_ids=["ORT-004"])
 
 
+def _check_quotation_marks(c: _Collector, pairs: dict[int, tuple[int, int | None]]) -> None:
+    text = c.prose
+    persian = [m.start() for m in re.finditer(f"[{L}]", text)]
+    if not persian:
+        return
+    has_inner_guillemets = {parent for pos, (partner, parent) in pairs.items()
+                            if parent is not None and pos < partner and text[pos] == "«"}
+    for m in re.finditer(r'["“”‘’]', text):
+        pos, mark = m.start(), m[0]
+        if mark == '"' and _escaped_double_quote(text, pos):
+            continue
+        if mark == "’" and pos > 0 and text[pos - 1:pos].isalpha() and text[pos + 1:pos + 2].isalpha():
+            continue
+        match = pairs.get(pos)
+        if match is None:
+            if _is_measurement_mark(text, pos):
+                continue
+            if not (_is_latin(c.letter_near(pos - 1, -1)) or _is_latin(c.letter_near(pos + 1, 1))):
+                c.add("M09", pos, pos + 1, "نشانهٔ نقل‌قول جفت ندارد؛ آغاز و پایان نقل را بررسی کنید",
+                      severity="advisory")
+            continue
+        partner, parent = match
+        start, end = sorted((pos, partner))
+        if bisect_left(persian, start) == bisect_left(persian, end):
+            continue  # preserve quotations in Latin script
+        outer = text[parent] if parent is not None else ""
+        if mark in "‘’" and (outer == "«" or start in has_inner_guillemets):
+            continue  # PUN-007 permits either orientation of this nesting
+        target = None
+        if mark in "“”":
+            if outer == "«":
+                target = "‘" if pos == start else "’"
+            elif outer not in {'“', '"'}:
+                target = "«" if pos == start else "»"
+        c.add("M09", pos, pos + 1, "شیوهٔ گیومه‌گذاری را برای هر دو سوی نقل‌قول بررسی کنید (PUN-007)",
+              after=target, severity="advisory", force_flag=True)
+
+
 def _check_marks(c: _Collector) -> None:
     text = c.prose
-    if re.search(f"[{L}]", text):
-        for m in re.finditer('"', text):
-            if _is_latin(c.letter_near(m.start() - 1, -1)) or _is_latin(c.letter_near(m.end(), 1)):
-                continue
-            c.add("M09", m.start(), m.end(), "گیومهٔ راست (\") در متن فارسی؛ معمولاً «» به کار می‌رود", severity="advisory")
-        n_open = 0
-        for m in re.finditer("[\u201C\u201D]", text):
-            if _is_latin(c.letter_near(m.start() - 1, -1)) or _is_latin(c.letter_near(m.end(), 1)):
-                continue
-            target = "«" if n_open % 2 == 0 else "»"
-            n_open += 1
-            c.add("M09", m.start(), m.end(), f"گیومهٔ لاتین «{m.group()}» در متن فارسی؛ «» به کار می‌رود",
-                  after=target, severity="advisory", force_flag=True)
-        for m in re.finditer("[\u2018\u2019]", text):
-            prev, nxt = text[m.start() - 1: m.start()], text[m.end(): m.end() + 1]
-            if _is_latin(c.letter_near(m.start() - 1, -1)) or _is_latin(c.letter_near(m.end(), 1)):
-                continue
-            if prev and nxt and is_persian_letter(prev) and is_persian_letter(nxt):
-                continue  # an apostrophe inside a transliterated word
-            line_start = text.rfind("\n", 0, m.start()) + 1
-            before = text[line_start: m.start()]
-            if before.count("«") > before.count("»"):
-                continue  # a quote inside «…» (PUN-007 allows ‘ ’ for a nested quotation)
-            c.add("M09", m.start(), m.end(), f"گیومهٔ تکی لاتین «{m.group()}» در متن فارسی؛ «» به کار می‌رود، "
-                  "مگر برای نقل‌قول درون نقل‌قول (PUN-007)", severity="advisory")
     for m in re.finditer(rf"(?<=[{L}])ـ+(?=[{L}])", text):
         c.add("M10", m.start(), m.end(),
               "کشیده (ـ) میان حروف؛ اگر به‌جای خط تیره میان دو واژه آمده است، آن را با فاصله یا «–» بنویسید",
@@ -453,9 +591,24 @@ def _beside_mixed(text: str, i: int) -> bool:
     return False
 
 
+def _shaping_joiner(text: str, i: int) -> bool:
+    prev, nxt = text[i - 1:i], text[i + 1:i + 2]
+    if not prev or not nxt:
+        return False
+    if all(not ch.isascii() and _other_script_neighbor(ch, "") and
+           (ch.isalpha() or unicodedata.category(ch).startswith("M")) for ch in (prev, nxt)):
+        return True
+    # The left symbol can end with a presentation selector or skin-tone modifier.
+    left = i - 1
+    while left >= 0 and ("\uFE0E" <= text[left] <= "\uFE0F" or "🏻" <= text[left] <= "🏿"):
+        left -= 1
+    return left >= 0 and unicodedata.category(text[left]) == unicodedata.category(nxt) == "So"
+
+
 def _check_controls(c: _Collector) -> None:
     """M11, in tiers: overrides and unbalanced controls matter; marks and isolates in mixed text are normal."""
     text = c.prose
+    rtl_anchors = set()
     for para_m in re.finditer(r"[^\n]+", text):
         para, base = para_m.group(), para_m.start()
         stack: list[int] = []
@@ -474,7 +627,14 @@ def _check_controls(c: _Collector) -> None:
                   severity="convention", force_flag=True)
         letters = [ch for ch in para if ch.isalpha()]
         first = letters[0] if letters else ""
-        if _is_latin(first) and sum(1 for ch in letters if not _is_latin(ch)) > len(letters) / 2:
+        if _is_latin(first) and sum(is_persian_letter(ch) for ch in letters) > len(letters) / 2:
+            prefix = len(para) - len(para.lstrip(" \t\uFEFF"))
+            anchor = para[prefix:prefix + 1]
+            if anchor and anchor in "\u200F\u061C":
+                rtl_anchors.add(base + prefix)
+                continue
+            if anchor and anchor in _BIDI_ISOLATE:
+                continue
             c.add("M11", base, base, "بند فارسی با حرف لاتین آغاز می‌شود؛ در HTML یا Markdown ممکن است چپ‌به‌راست "
                   "نمایش داده شود؛ RLM (U+200F) در آغاز بند یا dir=rtl بگذارید", after="\u200F",
                   severity="advisory", force_flag=True)
@@ -487,15 +647,18 @@ def _check_controls(c: _Collector) -> None:
             c.add("M11", i, i + 1, f"نویسهٔ جهت {name}: جاسازی یا وارونه‌سازی جهت است؛ به‌جای آن جداساز "
                   "(LRI/RLI … PDI) یا LRM/RLM به کار ببرید", severity="convention", force_flag=True)
         elif ch in "\u200E\u200F\u061C":
-            if not _beside_mixed(text, i):
+            if i not in rtl_anchors and not _beside_mixed(text, i):
                 c.add("M11", i, i + 1, f"نشانهٔ جهت {name} میان حروف فارسی کاری نمی‌کند؛ شاید از رونویسی آمده است",
                       after="", severity="advisory", force_flag=True)
         elif ch == "\u200D":
             prev, nxt = text[i - 1: i], text[i + 1: i + 2]
             if prev and is_persian_letter(prev) and not (nxt and is_persian_letter(nxt)):
                 continue  # forces the joining form, as in the abbreviation «ه‍.ق»
-            c.add("M11", i, i + 1, f"نویسهٔ نادیدنی {name}", severity="advisory")
-        elif ch == "\uFEFF" and i > 0:
+            if not _shaping_joiner(text, i):
+                c.add("M11", i, i + 1, f"نویسهٔ نادیدنی {name}", severity="advisory")
+        elif ch == "\uFEFF":
+            if i == 0:
+                continue  # preserve an initial UTF-8 byte order mark
             c.add("M11", i, i + 1, f"نویسهٔ نادیدنی {name} در میان متن؛ اگر برای جلوگیری از شکستن سطر است، "
                   "WORD JOINER (U+2060) به کار ببرید", after="", severity="advisory", force_flag=True)
         else:
@@ -620,12 +783,11 @@ def _phrase_index(corpus: Corpus) -> tuple[re.Pattern[str] | None, dict[str, dic
     return result
 
 
-def _check_phrases(c: _Collector, corpus: Corpus) -> None:
+def _check_phrases(c: _Collector, corpus: Corpus, prose: str) -> None:
     pattern, by_key = _phrase_index(corpus)
     if pattern is None:
         return
-    strip = re.compile(f"[{DIACRITICS}]")
-    for m in pattern.finditer(c.text):
+    for m in pattern.finditer(prose):
         found = _phrase_key(m.group())
         e = by_key.get("غیر" + found[4:] if found.startswith("غیر ") else found)
         if not e:
@@ -655,22 +817,27 @@ def _struct_patterns(corpus: Corpus) -> list[tuple[dict[str, Any], re.Pattern[st
     return out
 
 
-def _check_structures(c: _Collector, corpus: Corpus) -> None:
+def _check_structures(c: _Collector, corpus: Corpus, prose: str) -> None:
     """M16: sentence-shape patterns typical of translated or machine Persian. Flags only.
 
     In a pattern, "_" stands for one or more spaces or half-spaces. An entry with
     "per_paragraph": n fires only from the n-th match inside one paragraph on.
     """
+    if "M16" in c.off:
+        return
     paras = [m.start() for m in re.finditer(r"\n\s*\n", c.text)]
+    listed_phrases = ProtectedRanges([f for f in c.items if f["check"] == "M15"])
     for e, rx in _struct_patterns(corpus):
         need = e.get("per_paragraph", 1)
         seen: dict[int, int] = {}
-        for m in rx.finditer(c.prose):
+        for m in rx.finditer(prose):
+            if "\x00" in m[0]:
+                continue  # a wildcard must not bridge a masked literal or quotation
             para = bisect_right(paras, m.start())
             seen[para] = seen.get(para, 0) + 1
             if seen[para] < need:
                 continue
-            if any(f["check"] == "M15" and f["start"] < m.end() and m.start() < f["end"] for f in c.items):
+            if listed_phrases.touched(c.text, m.start(), m.end()) is not None:
                 continue  # already flagged as a listed expression
             before = len(c.items)
             c.add("M16", m.start(), m.end(), e["message"], severity=e.get("level", "advisory"),
@@ -679,12 +846,46 @@ def _check_structures(c: _Collector, corpus: Corpus) -> None:
                 c.items[-1]["rule_ids_override"] = [e["rule"]]
 
 
+def _check_advisories(c: _Collector, corpus: Corpus) -> None:
+    quotations = [{"start": start, "end": end} for start, end in c.quotes]
+    prose = _prose_only(c.prose, quotations)
+    _check_phrases(c, corpus, prose)
+    _check_structures(c, corpus, prose)
+
+
+def document_advisory_findings(
+    text: str, profile_id: str | None, protected_spans: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Evaluate listed expressions and sentence patterns before dividing a document."""
+    corpus = load()
+    profile = corpus.profiles.get(profile_id or "", {})
+    off = set(profile.get("mechanics", {}).get("off", []))
+    if {"M15", "M16"} <= off:
+        return []
+    detected = detect_protected(text)
+    collector = _Collector(text, [*protected_spans, *detected], set(), off, _quote_ranges(text, detected))
+    _check_advisories(collector, corpus)
+    rules = _rules_by_check(corpus)
+    for finding in collector.items:
+        finding["rule_ids_override"] = finding.get("rule_ids_override") or rules.get(finding["check"], [])
+    return sorted(collector.items, key=lambda f: (f["start"], f["end"], f["check"]))
+
+
+def _rules_by_check(corpus: Corpus) -> dict[str, list[str]]:
+    rules: dict[str, list[str]] = {}
+    for rid, rule in sorted(corpus.rules.items()):
+        for check in rule.get("checks", []):
+            rules.setdefault(check, []).append(rid)
+    return rules
+
+
 def check(
     text: str,
     *,
     profile_id: str | None = None,
     protected_spans: list[dict[str, Any]] | None = None,
     corpus: Corpus | None = None,
+    advisory_findings: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     corpus = corpus or load()
     detected = detect_protected(text)
@@ -693,20 +894,21 @@ def check(
     mech = profile.get("mechanics", {})
     patch_checks = set(mech.get("patch", DEFAULT_PATCH_CHECKS)) if profile_id else set(DEFAULT_PATCH_CHECKS)
     off = set(mech.get("off", []))
-    c = _Collector(text, protected, patch_checks, off, _quote_ranges(text, detected))
+    quotes, quote_pairs = _scan_quotes(text, detected)
+    c = _Collector(text, protected, patch_checks, off, quotes)
+    _check_quotation_marks(c, quote_pairs)
     for fn in (_check_letters, _check_digits, _check_punct, _check_spaces, _check_zwnj, _check_affixes,
                _check_marks, _check_hamza_he, _check_brackets):
         fn(c)
     _check_variants(c, corpus)
-    _check_phrases(c, corpus)
-    _check_structures(c, corpus)
-    rule_map: dict[str, list[str]] = {}
-    for rid, rule in corpus.rules.items():
-        for chk in rule.get("checks", []):
-            rule_map.setdefault(chk, []).append(rid)
+    if advisory_findings is None:
+        _check_advisories(c, corpus)
+    else:
+        c.items.extend(advisory_findings)
+    rule_map = _rules_by_check(corpus)
     items = sorted(c.items, key=lambda f: (f["start"], f["end"], f["check"]))
     for f in items:
-        f["rule_ids"] = f.pop("rule_ids_override", None) or sorted(rule_map.get(f["check"], []))
+        f["rule_ids"] = f.pop("rule_ids_override", None) or rule_map.get(f["check"], [])
     accepted: list[tuple[int, int]] = []
     auto_set: list[dict[str, Any]] = []
     for f in items:

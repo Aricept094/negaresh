@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import re
+from bisect import bisect_left, bisect_right
 from collections.abc import Iterator
 from typing import Any
 
@@ -11,6 +12,8 @@ from . import api, mechanics, patches
 from .corpus import load
 from .textutil import revision_of
 
+
+_PARAGRAPH_BREAK = re.compile(r"\r?\n[ \t]*\r?\n")
 
 def _edge_spans(text: str, start: int, end: int) -> list[dict[str, Any]]:
     """Preserve partial words and trailing spaces created by artificial boundaries."""
@@ -33,34 +36,42 @@ def document_chunks(text: str, limit: int, protected_spans: list[dict[str, Any]]
     if limit < 1:
         raise ValueError("chunk limit must be positive")
 
-    # Merge overlapping user spans for projection only. The document revision
-    # retains every original label and boundary.
-    manual = []
-    for span in sorted(protected_spans or [], key=lambda sp: sp["start"]):
+    detected = mechanics.detect_protected(text)
+    # A reference may be defined in another chunk. Carry globally detected
+    # links along with user protections, keeping their original offsets.
+    links = [span for span in detected if span["kind"] == "markdown_link"]
+    projected = []
+    for span in sorted([*(protected_spans or []), *links], key=lambda sp: sp["start"]):
         if span["end"] <= span["start"]:
             continue
-        if manual and span["start"] < manual[-1]["end"]:
-            manual[-1]["end"] = max(manual[-1]["end"], span["end"])
-            if manual[-1]["kind"] != span["kind"]:
-                manual[-1]["kind"] = "user"
+        if projected and span["start"] < projected[-1]["end"]:
+            projected[-1]["end"] = max(projected[-1]["end"], span["end"])
+            if projected[-1]["kind"] != span["kind"]:
+                projected[-1]["kind"] = "user"
         else:
-            manual.append(span.copy())
-    detected = mechanics.detect_protected(text)
-    ranges = sorted([(sp["start"], sp["end"]) for sp in [*detected, *manual]] + mechanics._quote_ranges(text, detected))
+            projected.append(span.copy())
+    ranges = sorted([(sp["start"], sp["end"]) for sp in [*detected, *projected]] + mechanics._quote_ranges(text, detected))
     merged: list[tuple[int, int]] = []
     for left, right in ranges:
         if merged and left < merged[-1][1]:
             merged[-1] = merged[-1][0], max(merged[-1][1], right)
         else:
             merged.append((left, right))
+    paragraph_ends = [match.end() for match in _PARAGRAPH_BREAK.finditer(text)]
+    projected_starts = [span["start"] for span in projected]
+    projected_ends = [span["end"] for span in projected]
     start = index = 0
     while start < len(text):
         end = min(start + limit, len(text))
-        active = [sp for sp in manual if sp["start"] < end and start < sp["end"]]
+        if end - start > 1 and text[end - 1:end + 1] == "\r\n":
+            end -= 1
+        first = bisect_right(projected_ends, start)
+        last = bisect_left(projected_starts, end)
         # Reserve two slots for the edges of a partial token or whitespace run.
-        if len(active) > 254:
-            end = active[254]["start"]
-            active = active[:254]
+        if last - first > 254:
+            last = first + 254
+            end = projected_starts[last]
+        active = projected[first:last]
         protected = []
         while index < len(merged) and merged[index][1] <= start:
             index += 1
@@ -68,11 +79,16 @@ def document_chunks(text: str, limit: int, protected_spans: list[dict[str, Any]]
             end = min(end, merged[index][1])
             protected = [{"start": 0, "end": end - start, "kind": "document"}]
         elif end < len(text):
-            for separator in ("\n\n", "\n", " "):
-                cut = text.rfind(separator, start, end)
-                if cut > start:
-                    end = cut if separator == " " else cut + len(separator)
-                    break
+            paragraph = bisect_right(paragraph_ends, end)
+            if paragraph and paragraph_ends[paragraph - 1] > start:
+                end = paragraph_ends[paragraph - 1]
+            else:
+                newline = text.rfind("\n", start, end)
+                space = max(text.rfind(" ", start, end), text.rfind("\t", start, end))
+                if newline > start:
+                    end = newline + 1
+                elif space > start:
+                    end = space
             for i in range(index, len(merged)):
                 left, right = merged[i]
                 if left >= end:
@@ -118,28 +134,58 @@ def validate_document(text: str, specification: dict[str, Any]) -> dict[str, Any
     if issues or patches.checked_revision(text, manual) != plan.document_revision:
         return api._error("invalid_input", "protected_spans_mismatch", "The document protections differ from the check.",
                           "Copy the document's saved protected_spans into the edit plan.")
-    groups = {g.start: g for g in plan.chunks}
-    if len(groups) != len(plan.chunks):
-        return api._error("invalid_input", "duplicate_chunk", "A chunk was supplied more than once.",
-                          "Group each chunk's edits together.")
+    groups = sorted(plan.chunks, key=lambda group: group.start)
+    seen_starts: set[int] = set()
+    previous_end = 0
+    for group in groups:
+        if group.start in seen_starts:
+            return api._error("invalid_input", "duplicate_chunk", "A chunk was supplied more than once.",
+                              "Group each chunk's edits together.")
+        if group.start >= len(text):
+            return api._error("invalid_input", "unknown_chunk", f"No source text starts at {group.start}.",
+                              "Use the start offset supplied by check --chunked.")
+        if not group.start < group.end <= len(text) or group.end - group.start > api.MAX_TEXT:
+            return api._error("invalid_input", "chunk_mismatch", f"Invalid chunk bounds at offset {group.start}.",
+                              "Use the offsets returned by check --chunked.")
+        if group.start < previous_end:
+            return api._error("invalid_input", "chunk_overlap", f"Chunks overlap at offset {group.start}.",
+                              "Submit disjoint checked chunks.")
+        seen_starts.add(group.start)
+        previous_end = group.end
+
     combined = []
     protected = [*manual, *mechanics.detect_protected(text)]
+    current_spans = {}
+    for start, chunk, spans in document_chunks(text, api.MAX_TEXT, manual):
+        # Document-wide protections still apply to plans made with older
+        # chunk boundaries. Artificial chunk edges belong to the saved slice.
+        protected.extend({**sp, "start": sp["start"] + start, "end": sp["end"] + start}
+                         for sp in spans if sp["kind"] == "document")
+        if start in seen_starts:
+            current_spans[start, start + len(chunk)] = spans
     rule_ids = set(load().rules)
     max_size = len(text)
-    for start, chunk, spans in document_chunks(text, api.MAX_TEXT, manual):
-        protected.extend({**sp, "start": sp["start"] + start, "end": sp["end"] + start} for sp in spans)
-        group = groups.pop(start, None)
-        if group is None:
-            continue
-        if group.end != start + len(chunk) or patches.checked_revision(chunk, spans) != group.validation_context.text_revision:
+    for group in groups:
+        start, end = group.start, group.end
+        chunk = text[start:end]
+        context = group.validation_context
+        if revision_of(chunk) != context.text_revision.partition(":spans:")[0]:
             return api._error("invalid_input", "chunk_mismatch", f"Chunk at offset {start} differs from its check.",
                               "Use the offsets and validation context returned by check --chunked.")
-        supplied = group.validation_context.protected_spans
+
+        supplied = context.protected_spans
         if supplied:
             resolved, issues = patches.resolve_spans(chunk, [span.model_dump() for span in supplied])
-            if issues or patches.checked_revision(chunk, resolved) != group.validation_context.text_revision:
-                return api._error("invalid_input", "protected_spans_mismatch", f"Protections differ at offset {start}.",
-                                  "Use the validation context returned for this chunk.")
+        elif ":spans:" in context.text_revision:
+            resolved, issues = current_spans.get((start, end), []), []
+        else:
+            resolved, issues = [], []
+        if issues or patches.checked_revision(chunk, resolved) != context.text_revision:
+            return api._error("invalid_input", "protected_spans_mismatch", f"Protections differ at offset {start}.",
+                              "Use the validation context returned for this chunk.")
+
+        spans = [*resolved, *_edge_spans(text, start, end)]
+        protected.extend({**sp, "start": sp["start"] + start, "end": sp["end"] + start} for sp in spans)
         result = patches.validate(chunk, [p.model_dump() for p in group.patches],
                                   [*spans, *mechanics.detect_protected(chunk)], rule_ids, api.MAX_TEXT * 2)
         if not result["valid"]:
@@ -148,9 +194,6 @@ def validate_document(text: str, specification: dict[str, Any]) -> dict[str, Any
             combined.append({**local, "start": start + local["start"], "end": start + local["end"],
                              "patch_id": f"{start}/{local['patch_id']}"})
         max_size += 2 * api.MAX_TEXT - len(chunk)
-    if groups:
-        return api._error("invalid_input", "unknown_chunk", f"No checked chunk starts at {min(groups)}.",
-                          "Use the start offset supplied by check --chunked.")
     result = patches.validate(text, combined, protected, rule_ids, max_size)
     if not plan.include_revised_text:
         result["revised_text"] = None

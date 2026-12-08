@@ -31,8 +31,11 @@ def _doctor() -> dict[str, object]:
     except metadata.PackageNotFoundError:
         info["mcp_sdk"] = None
     try:
+        from .mechanics import MECHANICS_VERSION
+
         corpus = load()
-        info.update(corpus_version=corpus.version, rules=len(corpus.rules), profiles=len(corpus.profiles),
+        info.update(corpus_version=corpus.version, mechanics_version=MECHANICS_VERSION,
+                    rules=len(corpus.rules), profiles=len(corpus.profiles),
                     variant_spellings=len(corpus.lexicon.get("variant_spellings", {})), search_backend="in_memory_scan",
                     healthy=True)
     except Exception as exc:
@@ -93,6 +96,7 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("--profile")
     p_check.add_argument("--protect", metavar="SPANS.json", help="JSON list of protected offsets or locators in the source file")
     p_check.add_argument("--chunked", action="store_true", help="check a whole document with quotation and code context")
+    p_check.add_argument("--chunk-size", type=int, help="check the whole document with this maximum chunk length")
     p_valid = sub.add_parser("validate", help="validate edits to a UTF-8 text file (the same check as validate_patches)")
     p_valid.add_argument("file", help="the original text, exactly as it was checked")
     p_valid.add_argument("patches", help="JSON file: a list of patches, or an object with 'patches' and "
@@ -101,6 +105,9 @@ def main(argv: list[str] | None = None) -> int:
     p_search = sub.add_parser("search", help="search the rules")
     p_search.add_argument("query")
     p_search.add_argument("--profile")
+    p_search.add_argument("--context", dest="context_text", help="sentence that helps rank matches for the query")
+    p_search.add_argument("--category", help="restrict results to a rule category")
+    p_search.add_argument("--limit", type=int, help="maximum number of results (1–8)")
     p_rule = sub.add_parser("rule", help="print one rule in full")
     p_rule.add_argument("rule_id")
     p_profile = sub.add_parser("profile", help="print a profile's conventions, or the list of profiles")
@@ -123,6 +130,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "corpus-info":
         _out(api.call("get_profile", {})[0]["data"])
     elif args.cmd == "check":
+        if args.chunk_size is not None and not 1 <= args.chunk_size <= api.MAX_TEXT:
+            p_check.error(f"--chunk-size must be between 1 and {api.MAX_TEXT} code points")
         text = _read_text(args.file)
         if text is None:
             return 2
@@ -137,15 +146,16 @@ def main(argv: list[str] | None = None) -> int:
             except json.JSONDecodeError as exc:
                 print(f"negaresh: invalid protected spans JSON: {exc.msg}", file=sys.stderr)
                 return 2
-        if args.chunked and text:
+        if (args.chunked or args.chunk_size is not None) and text:
             from .document import document_chunks
             from pydantic import ValidationError
-            from . import patches
+            from . import mechanics, patches
 
             try:
                 scope = api.ProtectedSpansInput(protected_spans=spans)
+                context = api.Context(profile_id=args.profile)
             except ValidationError as exc:
-                print(f"negaresh: invalid protected spans: {exc.errors()[0]['msg']}", file=sys.stderr)
+                print(f"negaresh: invalid check arguments: {exc.errors()[0]['msg']}", file=sys.stderr)
                 return 2
             manual, issues = patches.resolve_spans(text, [sp.model_dump() for sp in scope.protected_spans])
             if issues:
@@ -154,13 +164,38 @@ def main(argv: list[str] | None = None) -> int:
                     "retryable": True, "suggested_action": "Supply unique locators or exact document offsets."}))
                 return 1
             chunks = []
-            for start, chunk, protected in document_chunks(text, api.MAX_TEXT, manual):
-                env, is_error = api.call("check_mechanics", {"text": chunk, "protected_spans": protected, **ctx})
-                if is_error:
+            outcomes = {"findings_omitted": 0, "auto_patch_set_omitted": 0}
+            pieces = list(document_chunks(text, args.chunk_size or api.MAX_TEXT, manual))
+            protected_document = [*manual, *(
+                {**span, "start": span["start"] + start, "end": span["end"] + start}
+                for start, _, protected in pieces for span in protected if span["kind"] == "document"
+            )]
+            advisories = iter(mechanics.document_advisory_findings(text, context.profile_id, protected_document))
+            finding = next(advisories, None)
+            spanning = []
+            for start, chunk, protected in pieces:
+                end = start + len(chunk)
+                local = []
+                while finding is not None and finding["start"] < end:
+                    if finding["end"] <= end:
+                        local.append({**finding, "start": finding["start"] - start, "end": finding["end"] - start})
+                    else:
+                        ids = finding.pop("rule_ids_override")
+                        spanning.append({**finding, "rule_ids": ids})
+                    finding = next(advisories, None)
+                args_for_chunk = api.CheckMechanicsInput(text=chunk, protected_spans=protected, context=context)
+                env = api.check_mechanics(args_for_chunk, advisory_findings=local)
+                if env["error"]:
                     _out(env)
                     return 1
-                chunks.append({"start": start, "end": start + len(chunk), "original_text": chunk, "check": env["data"]})
-            _out({"document_revision": patches.checked_revision(text, manual), "protected_spans": manual, "chunks": chunks})
+                data = env["data"]
+                chunks.append({"start": start, "end": end, "original_text": chunk, "check": data})
+                for field in outcomes:
+                    outcomes[field] += data[field]
+            outcomes["findings_omitted"] += max(0, len(spanning) - mechanics.MAX_FINDINGS)
+            _out({"document_revision": patches.checked_revision(text, manual), "protected_spans": manual,
+                  "truncated": any(outcomes.values()), **outcomes, "chunks": chunks,
+                  "spanning_findings": spanning[:mechanics.MAX_FINDINGS]})
             return 0
         env, is_error = api.call("check_mechanics", {"text": text, "protected_spans": spans, **ctx})
         _out(env)
@@ -202,7 +237,10 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if valid else 1
     elif args.cmd == "search":
         ctx = {"context": {"profile_id": args.profile}} if args.profile else {}
-        env, is_error = api.call("search_rules", {"query": args.query, **ctx})
+        options = {"limit": args.limit} if args.limit is not None else {}
+        env, is_error = api.call("search_rules", {
+            "query": args.query, "context_text": args.context_text, "category": args.category, **options, **ctx,
+        })
         _out(env)
         return 1 if is_error else 0
     elif args.cmd == "rule":

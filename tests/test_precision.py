@@ -319,3 +319,212 @@ def test_heh_hamza_forms_count_as_one_style():
     msgs = [f["message"] for f in _check(text)["findings"] if f["check"] == "M12"]
     assert len(msgs) == 1 and "U+06C0" in msgs[0]
     assert not any("ناهمسانی" in m for m in msgs)
+
+
+@pytest.mark.parametrize("number,preferred", [
+    ("۱٬۲۳۴.۵", "۱٬۲۳۴٫۵"),
+    ("۱,۲۳۴.۵۶", "۱٬۲۳۴٫۵۶"),
+    ("۱،۲۳۴٫۵۶", "۱٬۲۳۴٫۵۶"),
+    ("۲.۵٬۰۰۰", None),
+    ("۳٫۴,۵۶۷", None),
+    ("۱.۲۳۴", None),
+    ("۱۲,۵", None),
+    ("۰۰۷.۲۵", None),
+])
+def test_numeric_separator_advice_uses_the_entire_value(number, preferred):
+    text = f"در متن {number} ثبت شد."
+    data = _check(text)
+    findings = [f for f in data["findings"] if f["check"] == "M03"]
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding["action"] == "flag" and finding["rule_ids"] == ["PUN-003"]
+    assert text[finding["start"]:finding["end"]] == number
+    candidate = finding["candidate_patch"]
+    assert (candidate["after"] if candidate else None) == preferred
+
+
+@pytest.mark.parametrize("text", [
+    "در فصل ۲.۳ توضیح آمده است.",
+    "شمارهٔ سند ۰۰۷.۲۵ ثبت شد.",
+    "در تاریخ: ۱۴۰۳.۱.۵ انجام شد.",
+    "نسخهٔ v۲.۵ نصب شد.",
+    "نسخهٔ ۱.۰۰۲.۰۰۳ نصب شد.",
+    "رقم ۱٬۲۳۴٫۵۶ ثبت شد.",
+])
+def test_numeric_separator_advice_preserves_identifiers_and_canonical_values(text):
+    assert not [f for f in _check(text)["findings"] if f["check"] == "M03"]
+
+
+@pytest.mark.parametrize("number", ["۱۲3", "۱۲٫5", "١۲3", "1٬۲۳۴", "3۵%"])
+def test_mixed_digit_warning_covers_the_whole_number(number):
+    data = _check(f"نتیجه {number} بود.")
+    findings = [(f["text"], f["rule_ids"], f["candidate_patch"]) for f in data["findings"] if f["check"] == "M03"]
+    assert findings == [(number.removesuffix("%"), ["PUN-010"], None)]
+
+
+@pytest.mark.parametrize("text", [
+    "کد AB۱۲3 و شمار ۱۴۰۲ ثبت شد.",
+    "نسخهٔ v١.٢ نصب شد.",
+    "در تاریخ 2024/01/12 گزارش ۱۴۰۳ بایگانی شد.",
+    "در سند ۱۴۰۲ کد PDF100 درج شد.",
+])
+def test_digit_consistency_leaves_labeled_values_and_product_codes_alone(text):
+    assert not [f for f in _check(text)["findings"] if f["check"] == "M03"]
+
+
+@pytest.mark.parametrize("text,number,replacement", [
+    ("مقدار ۱۲ و 12.5 ثبت شد.", "12.5", None),
+    ("مقدار ٥٠٫٥ ثبت شد.", "٥٠٫٥", "۵۰٫۵"),
+])
+def test_digit_consistency_reports_complete_decimal_values(text, number, replacement):
+    findings = [f for f in _check(text)["findings"] if f["check"] == "M03"]
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding["text"] == number and finding["rule_ids"] == ["PUN-010"]
+    assert (finding["candidate_patch"]["after"] if finding["candidate_patch"] else None) == replacement
+
+
+@pytest.mark.parametrize("text", [
+    "در هندی क्‌‌ष آمده است.",
+    "نگارش A‌‌B در رشتهٔ داده.",
+    "نشانهٔ 👩‌‌💻 در متن آمده است.",
+    "صورت نمایشی a‌́b است.",
+])
+def test_half_space_check_preserves_joiners_in_other_scripts(text):
+    assert not [f for f in _check(text)["findings"] if f["check"] == "M07"]
+
+
+@pytest.mark.parametrize("text,before,after,action", [
+    ("در فارسی می‌‌روم.", "‌‌", "‌", "patch"),
+    ("در متن PDF‌‌ها دیده شد.", "‌‌", "‌", "patch"),
+    ("این ‌‌ جمله است.", "‌‌", "", "patch"),
+    ("این واژه‌ است.", "‌", "", "patch"),
+    ("او گفت «بیرون‌؟».", "‌", "", "flag"),
+])
+def test_half_space_check_handles_the_whole_run_and_respects_quotations(text, before, after, action):
+    hits = [f for f in _check(text)["findings"] if f["check"] == "M07"]
+    assert len(hits) == 1
+    finding = hits[0]
+    assert finding["action"] == action
+    assert text[finding["start"]:finding["end"]] == before
+    assert finding["candidate_patch"]["after"] == after
+
+
+@pytest.mark.parametrize("text", [
+    "در متن 👩‍💻 آمده است.",
+    "ایموجی 👩🏽‍⚕️ در گزارش است.",
+    "پرچم 🏳️‍🌈 دیده شد.",
+    "در هندی क्‍ष آمده است.",
+    "\ufeffدر آغاز متن.",
+    "\u200f Python زبانی است که برنامه‌نویسان زیادی آن را دوست دارند.",
+    "\u2066Python\u2069 زبانی است که برنامه‌نویسان زیادی آن را دوست دارند.",
+    "Linux это система с открытым исходным кодом.",
+])
+def test_control_check_respects_valid_shaping_and_direction_context(text):
+    assert not [f for f in _check(text)["findings"] if f["check"] == "M11"]
+
+
+@pytest.mark.parametrize("text,mark", [
+    ("در متن الف‍ب آمده است.", "\u200d"),
+    ("در میان\ufeffمتن.", "\ufeff"),
+    ("در متن A‍B ثبت شد.", "\u200d"),
+    ("\u2066Python زبانی است که برنامه‌نویسان زیادی آن را دوست دارند.", "\u2066"),
+])
+def test_control_check_still_reports_unexpected_or_unmatched_controls(text, mark):
+    findings = [f for f in _check(text)["findings"] if f["check"] == "M11"]
+    assert [(f["text"], f["start"]) for f in findings] == [(mark, text.index(mark))]
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("سلام ،خوبی؟", "سلام، خوبی؟"),
+    ("کار تمام شد !حالا برویم.", "کار تمام شد! حالا برویم."),
+    ("گفت :سلام.", "گفت: سلام."),
+    ("گفت:«سلام».", "گفت: «سلام»."),
+    ("او آمد ؛سپس رفت.", "او آمد؛ سپس رفت."),
+    ("مثال  ,نکته.", "مثال، نکته."),
+])
+def test_punctuation_spacing_is_corrected_in_one_pass(text, expected):
+    checked, err = api.call("check_mechanics", {"text": text, "context": {"profile_id": "professional"}})
+    assert not err
+    data = checked["data"]
+    result, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text, "patches": data["auto_patch_set"],
+    })
+    assert result["data"]["revised_text"] == expected
+    assert not [f for f in _check(expected)["findings"] if f["check"] in {"M04", "M05"}]
+
+
+def test_unspaced_sentence_period_gets_an_advisory_patch():
+    hits = [f for f in _check("باران آمد.جاده بسته شد.")["findings"] if f["check"] == "M04"]
+    assert [(f["text"], f["action"], f["candidate_patch"]["after"]) for f in hits] == [(".", "flag", ". ")]
+
+
+@pytest.mark.parametrize("text", [
+    "بخش ۲.۳ است.",
+    "به ص.۵ نگاه کنید.",
+    "مثال الف.ب.پ فارسی است.",
+    "زمان ۱۲:۳۰ است.",
+    "قیمت ۱،۲۳۴ تومان است.",
+    "این را گفت . . . و رفت.",
+])
+def test_punctuation_spacing_preserves_numbers_abbreviations_and_ellipses(text):
+    assert not [f for f in _check(text)["findings"] if f["check"] == "M04"]
+
+
+@pytest.mark.parametrize("presentation,replacement,action", [
+    ("ﮐﺘﺎﺏ", "کتاب", "patch"),
+    ("ﻻ", "لا", "patch"),
+    ("ﯪ", "ئا", "flag"),
+    ("﷼", "ریال", "flag"),
+    ("ﷺ", "صلى الله عليه وسلم", "flag"),
+])
+def test_presentation_forms_use_their_actual_unicode_expansions(presentation, replacement, action):
+    hits = [f for f in _check(f"صورت {presentation} در متن.")["findings"] if f["check"] == "M02"]
+    assert len(hits) == 1
+    finding = hits[0]
+    assert finding["action"] == action and finding["text"] == presentation
+    assert finding["candidate_patch"]["after"] == replacement
+
+
+def test_canonical_composition_precedes_base_letter_replacement():
+    text = "نشانه ئ در متن."
+    check, err = api.call("check_mechanics", {"text": text})
+    assert not err
+    data = check["data"]
+    assert not [f for f in data["findings"] if f["check"] == "M01"]
+    result, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text, "patches": data["auto_patch_set"],
+    })
+    assert result["data"]["revised_text"] == "نشانه ئ در متن."
+
+
+def test_combining_mark_reordering_is_normalized_at_exact_offsets():
+    text = "در متن م\u0651\u064e آمده است."
+    indexed = text.index("م\u0651")
+    data = _check(text)
+    found = [f for f in data["findings"] if f["check"] == "M02"]
+    assert len(found) == 1
+    finding = found[0]
+    assert (finding["start"], finding["end"], finding["action"]) == (indexed, indexed + 3, "patch")
+    assert finding["candidate_patch"]["after"] == "م\u064e\u0651"
+    result, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text, "patches": data["auto_patch_set"],
+    })
+    revised = result["data"]["revised_text"]
+    assert revised == "در متن م\u064e\u0651 آمده است."
+    assert not [f for f in _check(revised)["findings"] if f["check"] == "M02"]
+
+
+def test_reordered_combining_marks_are_review_only_in_quotations_and_ignored_in_code():
+    text = "او گفت «م\u0651\u064e» و برای کد `م\u0651\u064e` را نشان داد."
+    found = [f for f in _check(text)["findings"] if f["check"] == "M02"]
+    assert len(found) == 1 and found[0]["action"] == "flag"
+
+
+
+def test_style_advisories_exclude_quoted_phrasing_and_repetition():
+    text = "او گفت «این مورد استفاده قرار گرفت و ارسال خواهد شد و تحویل خواهد شد». این گزارش مورد استفاده قرار گرفت و منتشر خواهد شد."
+    findings = [f for f in _check(text)["findings"] if f["check"] in {"M15", "M16"}]
+    assert [(f["check"], f["start"], f["text"]) for f in findings] == [
+        ("M15", text.rindex("مورد استفاده"), "مورد استفاده قرار گرفت"),
+    ]

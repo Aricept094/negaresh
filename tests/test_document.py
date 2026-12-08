@@ -165,3 +165,163 @@ def test_dense_protections_fit_chunk_api_without_gaps():
         for span in local:
             covered.update(range(start + span["start"], start + span["end"]))
     assert all(set(range(sp["start"], sp["end"])) <= covered for sp in spans)
+
+
+def test_reference_target_remains_protected_when_definition_is_in_another_chunk(monkeypatch):
+    monkeypatch.setattr(api, "MAX_TEXT", 44)
+    definition = "[يادداشت]: ./كتاب.md"
+    text = "[يك گزارش][يادداشت] و يك یادداشت.\n\n" + definition
+    plan = _plan(text, api.MAX_TEXT)
+    assert len(plan["chunks"]) == 2
+    data = validate_document(text, plan)["data"]
+    assert data["valid"]
+    assert data["revised_text"] == "[یک گزارش][يادداشت] و یک یادداشت.\n\n" + definition
+
+
+def test_footnote_marker_protection_crosses_chunks(monkeypatch):
+    monkeypatch.setattr(api, "MAX_TEXT", 44)
+    text = "در يك گزارش[^يادداشت] توضیح دادیم.\n\n[^يادداشت]: اين يك توضیح است."
+    plan = _plan(text, api.MAX_TEXT)
+    assert len(plan["chunks"]) == 2
+    data = validate_document(text, plan)["data"]
+    assert data["valid"]
+    assert data["revised_text"] == "در یک گزارش[^يادداشت] توضیح دادیم.\n\n[^يادداشت]: این یک توضیح است."
+
+
+def test_long_metadata_is_protected_in_every_chunk(monkeypatch):
+    monkeypatch.setattr(api, "MAX_TEXT", 44)
+    header = "---\nlarge: >\n" + "  پيش‌نويس و يك گزارش.\n" * 6 + "---"
+    text = header + "\n\nمتن يك گزارش."
+    plan = _plan(text, api.MAX_TEXT)
+    assert all(not c["patches"] for c in plan["chunks"] if c["end"] <= len(header))
+    result = validate_document(text, plan)["data"]
+    assert result["valid"]
+    assert result["revised_text"] == header + "\n\nمتن یک گزارش."
+
+
+@pytest.mark.parametrize("line_end,blank_line", [("\n", ""), ("\r\n", ""), ("\r\n", " \t ")])
+def test_chunk_prefers_complete_paragraphs_across_line_endings(line_end, blank_line):
+    paragraph = line_end.join([
+        "لازم به ذکر است که راه باز است.",
+        "لازم به ذکر است که دستگاه آماده است.",
+    ])
+    first = line_end.join(["متن نخست برای گزارش روزانه آماده است.", blank_line, ""])
+    text = first + paragraph
+    chunks = list(document_chunks(text, 75))
+    assert [chunk for _, chunk, _ in chunks] == [first, paragraph]
+    findings = [(start + finding["start"], finding["rule_ids"])
+                for start, chunk, protected in chunks
+                for finding in mechanics.check(chunk, profile_id="professional", protected_spans=protected)["findings"]
+                if finding["check"] == "M16"]
+    whole = mechanics.check(text, profile_id="professional")["findings"]
+    assert findings
+    assert findings == [(f["start"], f["rule_ids"]) for f in whole if f["check"] == "M16"]
+
+
+def test_chunk_does_not_split_crlf_at_length_limit():
+    text = "گزارش\r\nپایان."
+    chunks = list(document_chunks(text, len("گزارش\r")))
+    assert "".join(chunk for _, chunk, _ in chunks) == text
+    assert all(not chunk.endswith("\r") for _, chunk, _ in chunks)
+
+
+def test_saved_crlf_plan_validates_after_paragraph_chunking_changes(monkeypatch):
+    monkeypatch.setattr(api, "MAX_TEXT", 75)
+    first = "متن نخست برای گزارش روزانه آماده است.\r\n\r\n"
+    leading = "لازم به ذکر است که راه باز است.\r\n"
+    trailing = "لازم به ذکر است که دستگاه يك متن دارد."
+    text = first + leading + trailing
+    saved_start = len(first + leading)
+    assert saved_start not in {start for start, _, _ in document_chunks(text, api.MAX_TEXT)}
+    check = mechanics.check(trailing)
+    plan = {"document_revision": revision_of(text), "chunks": [
+        {"start": saved_start, "end": len(text), "validation_context": check["validation_context"],
+         "patches": check["auto_patch_set"]},
+    ]}
+    result = validate_document(text, plan)["data"]
+    assert result["valid"] and result["revised_text"] == text.replace("يك", "یک")
+    assert result["resolved_patches"][0]["start"] == text.index("ي")
+
+
+def test_saved_chunk_still_respects_document_wide_protection(monkeypatch):
+    monkeypatch.setattr(api, "MAX_TEXT", 42)
+    text = "«متن نقل. " + "جمله بدون تغییر. " * 6 + "يك پایان.»"
+    start = text.index("يك")
+    chunk = text[start:]
+    plain_check = mechanics.check(chunk)
+    assert plain_check["auto_patch_set"]
+    plan = {"document_revision": revision_of(text), "chunks": [
+        {"start": start, "end": len(text), "validation_context": plain_check["validation_context"],
+         "patches": plain_check["auto_patch_set"]},
+    ]}
+    result = validate_document(text, plan)["data"]
+    assert not result["valid"] and result["issues"][0]["code"] == "protected_span"
+
+
+def test_overlapping_saved_slices_are_rejected(monkeypatch):
+    monkeypatch.setattr(api, "MAX_TEXT", 12)
+    text = "گزارش نخست. سپس."
+    plan = {"document_revision": revision_of(text), "chunks": [
+        {"start": start, "end": end, "validation_context": {"text_revision": revision_of(text[start:end])}, "patches": []}
+        for start, end in [(0, 10), (6, len(text))]
+    ]}
+    assert validate_document(text, plan)["error"]["code"] == "chunk_overlap"
+
+
+def test_cli_summarizes_document_truncation_and_accepts_a_smaller_chunk_size(tmp_path):
+    text = "در يك گزارش.\r\n" * 180
+    source, plan_path, output = (tmp_path / p for p in ("draft.txt", "plan.json", "result.txt"))
+    source.write_bytes(text.encode("utf-8"))
+
+    def cli(*args):
+        return subprocess.run([sys.executable, "-m", "negaresh.cli", *args], check=True, capture_output=True)
+
+    truncated = json.loads(cli("check", source, "--chunked").stdout)
+    assert truncated["truncated"]
+    for field in ("findings_omitted", "auto_patch_set_omitted"):
+        assert truncated[field] > 0
+        assert truncated[field] == sum(item["check"][field] for item in truncated["chunks"])
+
+    complete = json.loads(cli("check", source, "--chunk-size", "350").stdout)
+    assert not complete["truncated"] and complete["findings_omitted"] == complete["auto_patch_set_omitted"] == 0
+    assert len(complete["chunks"]) > 1
+    assert complete["document_revision"] == truncated["document_revision"]
+    assert all(len(item["original_text"]) <= 350 for item in complete["chunks"])
+    plan = {"document_revision": complete["document_revision"], "protected_spans": complete["protected_spans"],
+            "chunks": [{"start": item["start"], "end": item["end"], "validation_context": item["check"]["validation_context"],
+                        "patches": item["check"]["auto_patch_set"]} for item in complete["chunks"]]}
+    plan_path.write_text(json.dumps(plan), encoding="utf-8")
+    cli("validate", source, plan_path, "--out", output)
+    assert output.read_bytes() == text.replace("يك", "یک").encode("utf-8")
+
+
+@pytest.mark.parametrize("text,chunk_size,spans_seam", [
+    ("طرح اجرا خواهد شد. گزارش منتشر خواهد شد. تصمیم اعلام خواهد شد.", 24, False),
+    ("او این محصول را به عنوان نمونه معرفی کرد.", 18, True),
+    ("جلسه مورد استفاده قرار گرفت.", 14, True),
+    ("نقل کد `مورد استفاده قرار گرفت`. جلسه مورد استفاده قرار گرفت.", 16, True),
+    ("او گفت «مورد استفاده قرار گرفت». جلسه مورد استفاده قرار گرفت.", 16, True),
+])
+def test_cli_advisory_findings_keep_document_context_across_forced_splits(tmp_path, text, chunk_size, spans_seam):
+    draft = tmp_path / "draft.txt"
+    draft.write_text(text, encoding="utf-8")
+    def cli(profile):
+        result = subprocess.run(
+            [sys.executable, "-m", "negaresh.cli", "check", draft, "--chunk-size", str(chunk_size),
+             "--profile", profile], check=True, capture_output=True,
+        )
+        return json.loads(result.stdout)
+
+    doc = cli("professional")
+    expected = [(f["start"], f["end"], f["rule_ids"])
+                for f in mechanics.check(text, profile_id="professional")["findings"] if f["check"] in {"M15", "M16"}]
+    actual = [(chunk["start"] + f["start"], chunk["start"] + f["end"], f["rule_ids"])
+              for chunk in doc["chunks"] for f in chunk["check"]["findings"] if f["check"] in {"M15", "M16"}]
+    actual += [(f["start"], f["end"], f["rule_ids"]) for f in doc["spanning_findings"]]
+    assert expected and sorted(actual) == sorted(expected)
+    assert bool(doc["spanning_findings"]) == spans_seam
+    assert all(f["action"] == "flag" and f["candidate_patch"] is None for f in doc["spanning_findings"])
+    assert all(text[f["start"]:f["end"]] == f["text"] for f in doc["spanning_findings"])
+    literary = cli("literary")
+    assert not literary["spanning_findings"]
+    assert all(f["check"] not in {"M15", "M16"} for c in literary["chunks"] for f in c["check"]["findings"])

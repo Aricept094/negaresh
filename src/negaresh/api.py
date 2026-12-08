@@ -87,7 +87,7 @@ class Patch(_Strict):
 
 class SearchRulesInput(_Strict):
     query: str = Field(min_length=1, max_length=512, description="Topic, word or phrase, in Persian or English.")
-    context_text: str | None = Field(default=None, max_length=4096, description="The sentence in question; searched only if the query finds nothing.")
+    context_text: str | None = Field(default=None, max_length=4096, description="The sentence in question. Helps rank results for a topic query; does not replace an explicit rule ID.")
     context: Context | None = None
     category: Category | None = None
     limit: int = Field(default=5, ge=1, le=8)
@@ -144,9 +144,8 @@ def _summary(rule: dict[str, Any]) -> dict[str, Any]:
 
 def search_rules(args: SearchRulesInput) -> dict[str, Any]:
     profile = args.context.profile_id if args.context else None
-    hits = search(args.query, category=args.category, profile_id=profile, limit=args.limit)
-    if not hits and args.context_text and canonical_rule_id(args.query) is None:
-        hits = search(args.context_text, category=args.category, profile_id=profile, limit=args.limit)
+    hits = search(args.query, category=args.category, profile_id=profile, limit=args.limit,
+                  context_text=args.context_text)
     data = {
         "backend": "in_memory_scan",
         "results": [{**_summary(h["rule"]), "match_rationale": h["match_rationale"],
@@ -179,6 +178,7 @@ def get_profile(args: GetProfileInput) -> dict[str, Any]:
             "formality_values": ["formal", "neutral", "informal", "unspecified"],
             "edit_levels": ["proofreading", "copyediting", "naturalizing", "substantive"],
             "rule_count": len(corpus.rules),
+            "mechanics_version": mechanics.MECHANICS_VERSION,
             "categories": sorted({r["category"] for r in corpus.rules.values()}),
             "limits": {"max_text_code_points": MAX_TEXT, "search_limit": 8, "held_texts": patches.MAX_HELD_TEXTS if patches.HOLD_ENABLED.get() else 0},
             "review_status": "Reviewed by a human editor.",
@@ -188,14 +188,17 @@ def get_profile(args: GetProfileInput) -> dict[str, Any]:
     return envelope("ok", {"profile": corpus.profiles[args.profile_id]})
 
 
-def check_mechanics(args: CheckMechanicsInput) -> dict[str, Any]:
+def check_mechanics(
+    args: CheckMechanicsInput, *, advisory_findings: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
     spans, issues = patches.resolve_spans(args.text, [s.model_dump() for s in args.protected_spans])
     if issues:
         return envelope("invalid_input", {"span_issues": issues},
                         error={"code": "protected_span_unresolved", "message": "A protected span could not be resolved.",
                                "retryable": True, "suggested_action": "Fix the span locator or give exact offsets."})
     profile = args.context.profile_id if args.context else None
-    data = mechanics.check(args.text, profile_id=profile, protected_spans=spans)
+    data = mechanics.check(args.text, profile_id=profile, protected_spans=spans,
+                           advisory_findings=advisory_findings)
     patches.hold(data["text_revision"], args.text, spans)
     return envelope("ok", data, truncated=data["findings_omitted"] > 0 or data["auto_patch_set_omitted"] > 0)
 

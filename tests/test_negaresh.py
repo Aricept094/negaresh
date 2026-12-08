@@ -122,6 +122,15 @@ def test_mcp_stdio_roundtrip():
                 await s.initialize()
                 tools = await s.list_tools()
                 names = {t.name for t in tools.tools}
+                search_tool = next(t for t in tools.tools if t.name == "search_rules")
+                assert {"context", "context_text", "category", "limit"} <= search_tool.input_schema["properties"].keys()
+                search = await s.call_tool("search_rules", {
+                    "query": "شمارش", "context_text": "٤ تا خرما", "category": "usage", "limit": 1,
+                    "context": {"profile_id": "conversational"},
+                })
+                hits = json.loads(search.content[0].text)["data"]["results"]
+                assert [h["id"] for h in hits] == ["USG-012"]
+                assert not hits[0]["applies_to_profile"]
                 res = await s.call_tool("check_mechanics", {"text": "می روم به خانه ي او",
                                                             "protected_spans": [{"locator": {"text": "خانه"}}]})
                 checked = json.loads(res.content[0].text)["data"]
@@ -272,3 +281,13 @@ def test_cli_rule_and_profile(capsys):
     assert json.loads(capsys.readouterr().out)["data"]["rule"]["id"] == "ORT-002"
     assert cli.main(["profile", "academic"]) == 0
     assert json.loads(capsys.readouterr().out)["status"] == "ok"
+
+
+def test_doctor_reports_the_mechanics_and_corpus_revisions():
+    import subprocess
+
+    proc = subprocess.run([sys.executable, "-m", "negaresh.cli", "doctor"], check=True, capture_output=True)
+    data = json.loads(proc.stdout)
+    assert data["healthy"]
+    assert data["mechanics_version"] == mechanics.MECHANICS_VERSION
+    assert data["corpus_version"] == load().version

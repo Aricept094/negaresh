@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.7
+
+- Improve rule search for natural Persian questions about grammar, usage, punctuation, and numbers. The corpus contains 193 rules.
+- Preserve Markdown structure and user-protected text during patch validation, including when a document is checked in chunks.
+- Evaluate style advisories across the whole document, including phrases split across chunks. Exclude quotations and code from phrase checks and repetition counts.
+- Refine checks for number formats, punctuation spacing, and Unicode normalization, with review-only findings where a replacement needs judgment.
+- Test the installed wheel before publishing and verify the MCP publisher download.
+
 ## 0.4.6
 
 - Validate whole-document edit plans across chunks. Preserve quoted material, Markdown code and user-marked spans, and replace the output file only after validation and a complete write.

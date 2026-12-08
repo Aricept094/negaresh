@@ -73,12 +73,14 @@ def _build_index(corpus: Corpus) -> dict[str, dict[str, Any]]:
             "term_scores": {},
             "literal_aliases": {a.casefold() for a in rule.get("aliases", [])},
             "has_counter_alias": len(ordinary_aliases) < len(aliases),
-            "ordinary_aliases": ordinary_aliases,
+            "alias_phrases_with_boundaries": [
+                key for a in ordinary_aliases if len(a) >= 3 and (key := _phrase_key(a)).strip()
+            ],
             "examples": {ex[key]: ex for ex in rule.get("examples", [])
                          for key in ("wrong", "right", "ok") if key in ex},
             "literal_titles": {rule["title_fa"].casefold(), rule["title_en"].casefold()},
             "alias_phrases": aliases,
-            "title": fold(rule.get("title_fa", "")),
+            "title_phrase": _phrase_key(fold(rule.get("title_fa", ""))),
         }
     weights = {t: log1p((len(index) - n + 0.5) / (n + 0.5)) for t, n in frequencies.items()}
     # Long spelling lists and example collections have more opportunities
@@ -102,14 +104,56 @@ def _applies(rule: dict[str, Any], profile_id: str | None) -> bool:
     return profile_id is None or "all" in profiles or profile_id in profiles
 
 
-def _alias_in_query(alias: str, q_fold: str) -> bool:
-    """A long alias may sit anywhere in the query; a short one must be a whole word or phrase."""
-    if len(alias) >= 5:
-        return alias in q_fold
-    return f" {alias} " in f" {q_fold} "
+def _phrase_key(folded: str) -> str:
+    """Pad word boundaries for phrase matching and keep sentence breaks distinct."""
+    separated = re.sub(r"[.!?؟؛;]+", " | ", folded)
+    words = re.sub(r"[^\w|]+", " ", separated).split()
+    return " " + " ".join(words).strip(" |") + " "
 
 
 def search(
+    query: str,
+    *,
+    category: str | None = None,
+    profile_id: str | None = None,
+    limit: int = 5,
+    corpus: Corpus | None = None,
+    context_text: str | None = None,
+) -> list[dict[str, Any]]:
+    options = {"category": category, "profile_id": profile_id, "corpus": corpus}
+    if not context_text or canonical_rule_id(query) is not None or query.strip() == context_text.strip():
+        return _rank_rules(query, limit=limit, **options)
+    depth = max(8, limit * 2)
+    query_hits = _rank_rules(query, limit=depth, **options)
+    context_hits = _rank_rules(context_text, limit=depth, **options)
+    if not query_hits or not context_hits:
+        return (query_hits or context_hits)[:limit]
+
+    by_query = {hit["rule"]["id"]: (i, hit) for i, hit in enumerate(query_hits, 1)}
+    by_context = {hit["rule"]["id"]: (i, hit) for i, hit in enumerate(context_hits, 1)}
+    combined = []
+    for rid in sorted(by_query.keys() | by_context.keys()):
+        query_rank, direct = by_query.get(rid, (0, None))
+        context_rank, supporting = by_context.get(rid, (0, None))
+        # Keep explicit lookups ahead of contextual discovery. A verbatim
+        # corpus example can otherwise supply more precise evidence than a topic.
+        direct_exact = direct and direct["match_rationale"] in {"title", "alias", "example"}
+        context_example = bool(supporting and supporting.get("matched_example"))
+        band = 2 if direct_exact else int(context_example)
+        score = (1 / (4 + query_rank) if query_rank else 0) + (0.8 / (4 + context_rank) if context_rank else 0)
+        if direct_exact:
+            score = -query_rank
+        hit = dict(direct or supporting)
+        if not direct_exact and (context_example or not direct):
+            hit["match_rationale"] = "context_example" if context_example else "context"
+        if context_example and not hit.get("matched_example"):
+            hit["matched_example"] = supporting["matched_example"]
+        combined.append((band, score, rid, hit))
+    combined.sort(key=lambda result: (-result[0], -result[1], result[2]))
+    return [hit for _, _, _, hit in combined[:limit]]
+
+
+def _rank_rules(
     query: str,
     *,
     category: str | None = None,
@@ -128,6 +172,7 @@ def search(
     written = query.strip()
     literal = written.casefold()
     q_fold = fold(query).strip()
+    query_phrase = _phrase_key(q_fold)
     has_counter = bool(_COUNT_EXPRESSION.search(q_fold))
     q_tokens = [stem_variants(t) for t in dict.fromkeys(search_tokens(query)) if t not in _STOP]
     if not literal:
@@ -151,8 +196,11 @@ def search(
             score += 20.0
             rationale = "alias"
         elif q_fold and len(q_fold) >= 3 and (
-            any(q_fold in a or _alias_in_query(a, q_fold) for a in entry["ordinary_aliases"] if len(a) >= 3)
-            or q_fold in entry["title"]
+            query_phrase.strip() and (
+                any(query_phrase in a or (" " in a.strip() and a in query_phrase)
+                    for a in entry["alias_phrases_with_boundaries"])
+                or query_phrase in entry["title_phrase"]
+            )
         ):
             score += 8.0
             rationale = "normalized"

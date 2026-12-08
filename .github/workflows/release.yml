@@ -22,11 +22,15 @@ jobs:
         with:
           python-version: "3.12"
           activate-environment: true
-      - name: Test
+      - name: Check generated corpus and rulebook
+        run: python tools/build.py --check
+      - name: Build
+        run: uv build --out-dir dist
+      - name: Test installed release wheel
         run: |
-          uv pip install -e ".[dev]"
-          python tools/build.py --check
-          python -m pytest -q tests
+          uv pip install ./dist/negaresh-*.whl "pytest>=8"
+          cd "$RUNNER_TEMP"
+          python -m pytest -q "$GITHUB_WORKSPACE/tests"
       - name: Versions agree
         run: |
           v=$(python -c "import tomllib;print(tomllib.load(open('pyproject.toml','rb'))['project']['version'])")
@@ -37,8 +41,6 @@ jobs:
           test "$v" = "$(jq -r .version gemini-extension.json)"
           test "$v" = "$(python -c 'import negaresh; print(negaresh.__version__)')"
           test "$v" = "$(python -c "import json;print(json.load(open('src/negaresh/data/corpus.json',encoding='utf-8'))['corpus_version'].split('+')[0])")"
-      - name: Build
-        run: uv build --out-dir dist
       - uses: actions/upload-artifact@v4
         with:
           name: dist

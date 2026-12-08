@@ -87,7 +87,9 @@ class ProtectedRanges:
             if left >= right:
                 continue
             self.starts.append(left)
-            self.by_start[left] = self.by_end[right] = span
+            # A complete HTML tag or block already has its own delimiters.
+            if span.get("kind") != "html_markup":
+                self.by_start[left] = self.by_end[right] = span
             longest = self.furthest[-1] if self.furthest and self.furthest[-1]["end"] >= right else span
             self.furthest.append(longest)
 
@@ -223,8 +225,9 @@ def validate(
             continue
         shift = shifts[bisect_right(ends, start)]
         left, right = start + shift, end + shift
-        joined_left = start in edited_ends and left > 0 and not text[left - 1].isspace()
-        joined_right = end in starts and right < len(text) and not text[right].isspace()
+        needs_separator = sp.get("kind") != "html_markup"
+        joined_left = needs_separator and start in edited_ends and left > 0 and not text[left - 1].isspace()
+        joined_right = needs_separator and end in starts and right < len(text) and not text[right].isspace()
         if joined_left or joined_right or text[left:right] != original[start:end]:
             out.update(valid=False, resolved_patches=[], issues=[{"code": "protected_span", "span": sp}])
             return out

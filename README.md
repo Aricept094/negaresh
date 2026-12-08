@@ -124,7 +124,7 @@ uvx negaresh serve
 
 ### Claude Code (plugin)
 
-The plugin installs the skill. It starts no server: when a check is needed, the skill runs `uvx --from "negaresh>=0.4.6" negaresh check` or `… validate`, which exits as soon as it is done. The version floor makes uv fetch a CLI that includes the reviewed rule set and spelling corrections. In Claude Code:
+The plugin installs the skill. It starts no server: when a check is needed, the skill runs `uvx --from "negaresh>=0.4.7" negaresh check` or `… validate`, which exits as soon as it is done. The version floor makes uv fetch a CLI that includes the reviewed rule set and spelling corrections. In Claude Code:
 
 ```
 /plugin marketplace add Aricept094/negaresh
@@ -236,11 +236,13 @@ All tools are read-only. The server stores no text on disk. Each call takes up t
 negaresh doctor
 ```
 
+The diagnostic output includes the installed package, corpus, and mechanics revisions. The MCP `get_profile` summary also reports the mechanics revision.
+
 ```bash
 negaresh check draft.txt --profile academic
 ```
 
-For names, quoted passages, or other protected text, pass `--protect spans.json` to `check`. The file contains a JSON list such as `[{"locator":{"text":"نام دقیق"},"kind":"name"}]`. Offsets and locators refer to the full input file. For a long document, add `--chunked`. Save the returned `document_revision` and `protected_spans`. Each item in `chunks` gives its original document offsets, exact `original_text`, and the usual `check` result with chunk-relative offsets. Use each item’s text and validation context together when validating its edits. Fragments of an oversized quote or code block are protected through validation.
+For names, quoted passages, or other protected text, pass `--protect spans.json` to `check`. The file contains a JSON list such as `[{"locator":{"text":"نام دقیق"},"kind":"name"}]`. Offsets and locators refer to the full input file. For a long document, add `--chunked`. Chunking prefers whole paragraphs with LF or CRLF line endings. Listed-expression and sentence-pattern checks (M15 and M16) use the original document. Repetition checks count occurrences in the original paragraph even when it must be split. A finding that crosses a chunk boundary appears in `spanning_findings` with document-relative offsets. The result reports `truncated`, `findings_omitted`, and `auto_patch_set_omitted` for the whole document. If any entries were omitted, use `--chunk-size 1000` or a smaller limit to check with more, shorter chunks. Save the returned `document_revision` and `protected_spans`. Each item in `chunks` gives its original document offsets, exact `original_text`, and the usual `check` result with chunk-relative offsets. Use each item’s text and validation context together when validating its edits. Fragments of an oversized quote or code block are protected through validation. Markdown link destinations and reference identifiers, including footnote identifiers, are preserved even when the definition is in another chunk. The visible link text and footnote prose remain editable. A complete YAML metadata block at the beginning of a Markdown document is also protected. HTML tags, attributes, and comments are protected along with the contents of HTML code, preformatted, script, and style blocks.
 
 ```bash
 negaresh validate draft.txt patches.json --out revised.txt
@@ -248,10 +250,16 @@ negaresh validate draft.txt patches.json --out revised.txt
 
 For edits saved after a check, put `text_revision` and `protected_spans` from its `data.validation_context` in `patches.json` alongside `patches`. A change anywhere in the draft then fails validation. A bare list validates against the file supplied at invocation.
 
-For a chunked document, use the same validate command with a JSON object containing the saved `document_revision`, `protected_spans` and a `chunks` list. For each chunk you edit, copy its `start`, `end`, and `check.validation_context` (as `validation_context`) and add a `patches` list containing the edits you reviewed. Omit untouched chunks. The command checks the whole document revision, validates the selected edits together, and writes the rebuilt document only after all checks pass.
+For a chunked document, use the same validate command with a JSON object containing the saved `document_revision`, `protected_spans` and a `chunks` list. For each chunk you edit, copy its `start`, `end`, and `check.validation_context` (as `validation_context`) and add a `patches` list containing the edits you reviewed. Omit untouched chunks. The command checks the whole document revision, validates the selected edits together, and writes the rebuilt document only after all checks pass. Saved chunk offsets remain usable after chunking changes if the original text and protection context still match.
 
 ```bash
 negaresh search "نیم‌فاصله می"
+```
+
+For a broad topic, add the sentence you are editing so search can rank more specific rules. MCP clients can pass the same sentence as `context_text` to `search_rules`. Use `--profile`, `--category`, or `--limit` to set the register, restrict the rule category, or cap the result count. A rule ID still looks up that rule directly.
+
+```bash
+negaresh search "نشانه گذاری" --context "نامه   رسید." --category punctuation --limit 3
 ```
 
 ```bash
