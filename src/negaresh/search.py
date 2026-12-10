@@ -10,11 +10,33 @@ from math import log1p
 from typing import Any
 
 from .corpus import Corpus, load
-from .textutil import canonical_rule_id, cited_rule_ids, fold, search_tokens, stem_variants
+from .textutil import DIACRITICS, LETTER_CLASS, ZWNJ, canonical_rule_id, cited_rule_ids, fold, search_tokens, stem_variants
 
 _FIELD_WEIGHTS = (("aliases", 5.0), ("title_fa", 4.0), ("title_en", 3.0), ("guidance", 1.5), ("examples_text", 1.0))
 _STOP = {"و", "در", "به", "از", "که", "را", "با", "این", "ان", "است", "برای", "یا", "تا", "the", "a", "of", "in", "to", "and", "or", "is"}
 _SYMBOL_QUOTES = {"«": "»", "“": "”", '"': '"', "`": "`"}
+_QUOTED_TEXT = re.compile("|".join(
+    rf"{re.escape(opener)}([^{re.escape(closer)}]*){re.escape(closer)}"
+    for opener, closer in _SYMBOL_QUOTES.items()
+))
+_SPELLING_WORD = re.compile(rf"[{LETTER_CLASS}{ZWNJ}{DIACRITICS}]+")
+_SPELLING_CUE = re.compile(r"(?<!\w)(?:املا(?:یی?)?|املاء|درست[ -]+نویسی)(?!\w)")
+_SPELLING_ALTERNATIVES = re.compile(r"\s+(?:یا|or)\s+", re.IGNORECASE)
+_REFERENCE_LIST = re.compile(
+    r"(?<!\w)(?:کتاب[ \u200c]*شناسی|منابع|ماخذ|مراجع|مدخل(?:ی|ها)?|bibliography|references|reference list)(?!\w)"
+)
+_CITATION_CONTEXT = re.compile(
+    r"(?<!\w)(?:ارجاع(?:ات|[\u200c ]?ها)?|استناد(?:ها)?|متن|citat(?:ion|ions)|in-text)(?!\w)"
+)
+_REFERENCE_MISMATCH = re.compile(
+    r"(?<!\w)(?:اختلاف|مغایرت|ناهمخوانی|ناسازگاری|عدم[ \u200c]+تطابق"
+    r"|جا[ \u200c]+افتاده|پیدا[ \u200c]+ن(?:کرد\w*|شد\w*)|نیست|ندار(?:د|ند)|نیامده"
+    r"|جور[ \u200c]+در[ \u200c]*نمی[ \u200c]*اید|(?:همان|یک)[ \u200c]+سال"
+    r"|unmatched|missing|no matching|differ(?:s|ent)?|mismatch(?:es)?)(?!\w)"
+)
+_PUBLICATION_YEAR = re.compile(r"(?<!\d)(?:1[234]\d{2}|19\d{2}|20\d{2})(?!\d)")
+_YEAR_CUE = re.compile(r"(?<!\w)(?:سال|تاریخ|years?)(?!\w)")
+_IN_TEXT_CUE = re.compile(r"(?<!\w)(?:متن|in-text)(?!\w)")
 
 # A number changes freely in expressions such as «دو تا کتاب». Keep ranges
 # like «دو تا پنج» separate so they do not earn a counter-expression match.
@@ -56,6 +78,14 @@ _EXCEPTION_TERMS = {
 }
 
 
+def _reference_mismatch_question(query: str) -> bool:
+    if not (_REFERENCE_LIST.search(query) and _CITATION_CONTEXT.search(query)):
+        return False
+    return bool(_REFERENCE_MISMATCH.search(query) or
+                (_IN_TEXT_CUE.search(query) and _YEAR_CUE.search(query)
+                 and len(set(_PUBLICATION_YEAR.findall(query))) > 1))
+
+
 def _examples_text(rule: dict[str, Any]) -> str:
     parts: list[str] = []
     for ex in rule.get("examples", []):
@@ -69,9 +99,48 @@ def _index() -> dict[str, dict[str, Any]]:
     return _build_index(load())
 
 
+def _spelling_index(corpus: Corpus) -> dict[str, dict[str, list[dict[str, Any]]]]:
+    by_rule: dict[str, dict[str, list[dict[str, Any]]]] = {"ORT-042": {}, "ORT-045": {}}
+    exclusions = corpus.lexicon.get("variant_review_exclusions", {})
+    notes = corpus.lexicon.get("variant_notes", {})
+    for table, source in (("variant_spellings", "dastur-khat-1401"), ("variant_spellings_samiee", "samiee-1386")):
+        for variant, listed in corpus.lexicon.get(table, {}).items():
+            entry: dict[str, Any] = {"variant": variant, "listed_forms": listed, "source": source}
+            if variant in notes:
+                entry["source_note"] = notes[variant]
+            exception = exclusions.get(variant)
+            if exception:
+                entry["accepted_use"] = exception
+            forms = by_rule["ORT-045" if exception else "ORT-042"]
+            for form in dict.fromkeys([variant, *listed]):
+                forms.setdefault(form, []).append(entry)
+    return by_rule
+
+
+def _spelling_matches(written: str, forms: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    query = written.rstrip("؟?").strip()
+    quoted = query.strip("«»“”\"`")
+    if quoted in forms:
+        return forms[quoted]
+    alternatives = _SPELLING_ALTERNATIVES.split(quoted)
+    if len(alternatives) == 2:
+        left, right = (form.strip("«»“”\"`") for form in alternatives)
+        if matches := [entry for entry in forms.get(left, []) if entry in forms.get(right, [])]:
+            return matches
+    if not _SPELLING_CUE.search(query):
+        return []
+    matches = []
+    for word in dict.fromkeys(_SPELLING_WORD.findall(query)):
+        for entry in forms.get(word, []):
+            if entry not in matches:
+                matches.append(entry)
+    return matches
+
+
 def _build_index(corpus: Corpus) -> dict[str, dict[str, Any]]:
     frequencies: Counter[str] = Counter()
     index: dict[str, dict[str, Any]] = {}
+    spelling = _spelling_index(corpus)
     for rid, rule in corpus.rules.items():
         fields: dict[str, set[str]] = {}
         for name, _ in _FIELD_WEIGHTS:
@@ -104,6 +173,7 @@ def _build_index(corpus: Corpus) -> dict[str, dict[str, Any]]:
             "literal_titles": {rule["title_fa"].casefold(), rule["title_en"].casefold()},
             "alias_phrases": aliases,
             "title_phrase": _phrase_key(fold(rule.get("title_fa", ""))),
+            "spelling_forms": spelling.get(rid, {}),
         }
     weights = {t: log1p((len(index) - n + 0.5) / (n + 0.5)) for t, n in frequencies.items()}
     # Long spelling lists and example collections have more opportunities
@@ -173,7 +243,9 @@ def search(
         context_rank, supporting = by_context.get(rid, (0, None))
         # Keep explicit lookups ahead of contextual discovery. A verbatim
         # corpus example can otherwise supply more precise evidence than a topic.
-        direct_exact = direct and direct["match_rationale"] in {"title", "alias", "example"}
+        direct_exact = direct and direct["match_rationale"] in {
+            "title", "alias", "example", "spelling_variant", "reference_mismatch",
+        }
         context_example = bool(supporting and supporting.get("matched_example"))
         band = 2 if direct_exact else int(context_example)
         score = (1 / (4 + query_rank) if query_rank else 0) + (0.8 / (4 + context_rank) if context_rank else 0)
@@ -210,6 +282,10 @@ def _rank_rules(
     quoted_symbol = written[1:-1] if len(written) > 2 and _SYMBOL_QUOTES.get(written[0]) == written[-1] else ""
     if any(ch.isalnum() for ch in quoted_symbol):
         quoted_symbol = ""
+    symbol_mentions = {
+        symbol for groups in _QUOTED_TEXT.findall(written)
+        for group in groups if (symbol := group.strip(" \t\r\n")) and not any(ch.isalnum() for ch in symbol)
+    }
     q_fold = fold(query).strip()
     query_phrase = _phrase_key(q_fold)
     has_counter = bool(_COUNT_EXPRESSION.search(q_fold))
@@ -217,10 +293,11 @@ def _rank_rules(
         rid for rid, pattern in (("GRM-051", _PREREQUISITE_QUESTION), ("DSC-009", _ANALOGY_QUESTION))
         if pattern.search(q_fold)
     }
+    reference_mismatch = _reference_mismatch_question(q_fold)
     q_tokens = [stem_variants(t) for t in dict.fromkeys(search_tokens(query)) if t not in _STOP]
     if not literal:
         return []
-    scored: list[tuple[int, float, str, str]] = []
+    scored: list[tuple[int, float, str, str, list[dict[str, Any]]]] = []
     for rid, entry in index.items():
         rule = corpus.rules[rid]
         if category and rule["category"] != category:
@@ -228,6 +305,7 @@ def _rank_rules(
         score = 0.0
         rationale = "lexical"
         exact = 0
+        spelling = _spelling_matches(written, entry["spelling_forms"]) if entry["spelling_forms"] else []
         if literal in entry["literal_titles"]:
             exact, score, rationale = 4, 20.0, "title"
         elif literal in entry["literal_aliases"] or quoted_symbol in entry["literal_aliases"]:
@@ -238,6 +316,12 @@ def _rank_rules(
             exact = 1
             score += 20.0
             rationale = "alias"
+        elif symbol_mentions & entry["literal_aliases"]:
+            exact, score, rationale = 1, 20.0, "alias"
+        elif spelling:
+            exact, score, rationale = 1, 20.0, "spelling_variant"
+        elif reference_mismatch and rid == "TRM-014":
+            exact, score, rationale = 1, 20.0, "reference_mismatch"
         elif q_fold and len(q_fold) >= 3 and (
             query_phrase.strip() and (
                 any(query_phrase in a or (" " in a.strip() and a in query_phrase)
@@ -259,12 +343,12 @@ def _rank_rules(
             continue
         if not _applies(rule, profile_id):
             score *= 0.85 if profile_id in entry["exception_registers"] else 0.5
-        scored.append((exact, score, rid, rationale))
+        scored.append((exact, score, rid, rationale, spelling))
     scored.sort(key=lambda s: (-s[0], -s[1], s[2]))
     floor = max(2.0, scored[0][1] * 0.25) if scored else 0
     return [
         {"rule": corpus.rules[rid], "match_rationale": rationale, "applies_to_profile": _applies(corpus.rules[rid], profile_id),
-         "matched_example": index[rid]["examples"].get(written)}
-        for exact, score, rid, rationale in scored[:limit]
+         "matched_example": index[rid]["examples"].get(written), "spelling_entries": spelling}
+        for exact, score, rid, rationale, spelling in scored[:limit]
         if exact or score >= floor
     ]

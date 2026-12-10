@@ -35,6 +35,9 @@ _SUFFIXES = ("هایی", "های", "ها", "ترین", "تر", "ان", "ی")
 _PREFIXES = ("نمی", "می", "بی")
 _RULE_ID = r"[a-z]{3}-[0-9]{3}"
 _ID_HYPHENS = str.maketrans("‐‑–", "---")
+_BIDI_CONTROLS = "\u061c\u200e\u200f\u202a-\u202e\u2066-\u2069"
+_ID_BIDI_RE = re.compile(f"[{_BIDI_CONTROLS}]")
+RULE_ID_INPUT_PATTERN = rf"^[A-Za-z0-9۰-۹٠-٩._‐‑–{_BIDI_CONTROLS}-]+$"
 _RULE_CITATION = re.compile(rf"(?<![\w-]){_RULE_ID}(?![\w-])")
 
 
@@ -50,14 +53,20 @@ def fold(text: str) -> str:
     return text.translate(_FOLD).lower()
 
 
+def _fold_id_text(text: str) -> str:
+    # Direction controls can be copied with an ID or occur between its characters.
+    # Strip them before checking boundaries so they cannot split a compound code.
+    return _ID_BIDI_RE.sub("", fold(text)).translate(_ID_HYPHENS)
+
+
 def canonical_rule_id(text: str) -> str | None:
-    candidate = fold(text).strip().translate(_ID_HYPHENS)
+    candidate = _fold_id_text(text).strip()
     return candidate.upper() if re.fullmatch(_RULE_ID, candidate) else None
 
 
 def cited_rule_ids(text: str) -> list[str]:
     """Find standalone identifiers in mention order, skipping repeated citations."""
-    matches = _RULE_CITATION.findall(fold(text).translate(_ID_HYPHENS))
+    matches = _RULE_CITATION.findall(_fold_id_text(text))
     return list(dict.fromkeys(match.upper() for match in matches))
 
 

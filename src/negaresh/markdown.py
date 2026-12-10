@@ -6,6 +6,7 @@ import re
 import unicodedata
 from bisect import bisect_left, bisect_right
 from html import unescape
+from typing import NamedTuple
 from urllib.parse import unquote
 
 from .textutil import fold
@@ -19,8 +20,12 @@ _FIRST_MAPPING_KEY = re.compile(
 _BRACKETS = re.compile(r"\\[^\r\n]|[\[\]]")
 _BLANK = re.compile(r"\n[ \t\r]*\n")
 _REF_LABEL = r"(?:\\.|[^\[\]\\\r\n])*"
+_LABEL_SPACE = re.compile(r"[ \t\r\n]+")
 _FOLLOWING_REF = re.compile(rf"\[({_REF_LABEL})\]")
 _ANGLE_TARGET = re.compile(r"<(?:\\.|[^<>\\\r\n])*>")
+# CommonMark excludes ASCII spaces and controls from bare destinations.
+_ASCII_SPACE_OR_CONTROL = r"\x00-\x20\x7f"
+_DESTINATION_BREAK = re.compile(rf"[{_ASCII_SPACE_OR_CONTROL}]")
 _TITLE = r"""(?:"(?:\\.|[^"\\\r\n])*"|'(?:\\.|[^'\\\r\n])*'|\((?:\\.|[^)\\\r\n])*\))"""
 
 _GAP = r"[ \t]*(?:\r?\n[ \t]*)?"
@@ -29,7 +34,8 @@ _SPACE = re.compile(_GAP)
 _TITLE_END = re.compile(rf"{_SEPARATOR}{_TITLE}{_GAP}\)")
 _REFERENCE = re.compile(
     rf"^ {{0,3}}\[(?!\^)(?P<label>{_REF_LABEL})\]:{_GAP}"
-    rf"(?P<target>{_ANGLE_TARGET.pattern}|[^\s<>]+)(?:{_SEPARATOR}{_TITLE})?[ \t]*(?=\r?$)", re.M,
+    rf"(?P<target>{_ANGLE_TARGET.pattern}|[^{_ASCII_SPACE_OR_CONTROL}<>]+)"
+    rf"(?:{_SEPARATOR}(?P<title>{_TITLE}))?[ \t]*(?=\r?$)", re.M,
 )
 FOOTNOTE_MARKER = r"^ {0,3}\[(?P<label>\^[^\s\[\]\\]+)\]:"
 _FOOTNOTE = re.compile(FOOTNOTE_MARKER, re.M)
@@ -48,7 +54,7 @@ CITATION_KEY = r"(?<![\w@\\\u200c])-?@(?:\{[^{}\r\n]+\}|\w+(?:[:.#$%&+?<>~/\-]\w
 _ATTRIBUTE_VALUE = r"""(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|[^\s{}"'=]+)"""
 _ATTRIBUTE = rf"""(?:\.[^\s{{}}"'.#=]+|[\w:.-]+={_ATTRIBUTE_VALUE})"""
 PANDOC_ATTRIBUTES = rf"""(?<!\\)\{{[ \t]*(?:{_ATTRIBUTE}[ \t]+)*\#[^\s{{}}"'=]+(?:[ \t]+{_ATTRIBUTE})*[ \t]*\}}"""
-_FRAGMENT = re.compile(r"(?:<#([^<>\r\n]+)>|#([^\s()<>]+))")
+_FRAGMENT = re.compile(rf"(?:<#([^<>\r\n]+)>|#([^{_ASCII_SPACE_OR_CONTROL}()<>]+))")
 _HEADINGS = re.compile(
     r"^ {0,3}#{1,6}[ \t]+(?P<atx>[^\r\n]+)"
     r"|^ {0,3}(?!(?:[-+*>#]|\d+[.)])[ \t])(?P<setext>[^\s#>][^\r\n]*)"
@@ -57,6 +63,17 @@ _HEADINGS = re.compile(
 _CLOSING_HASHES = re.compile(r"[ \t]+#+[ \t]*$")
 _HEADING_ATTRIBUTES = re.compile(PANDOC_ATTRIBUTES + r"[ \t]*$")
 _UNDERSCORE_EMPHASIS = re.compile(r"(?<!\w)(_{1,3})(?!_)(?=\S)([^_\r\n]+?)(?<=\S)\1(?!\w)")
+_TABLE_LINE = re.compile(r"^[^\r\n]*", re.M)
+_TABLE_PIPE = re.compile(r"\\[\\|]|\|")
+_TABLE_ALIGNMENT = re.compile(r"[ \t]*:?-+:?[ \t]*(?:\|[ \t]*:?-+:?[ \t]*)*")
+_BLOCK_START = re.compile(
+    r"^ {0,3}(?:>|#{1,6}(?:[ \t]|$)|[-+*][ \t]|\d{1,9}[.)][ \t]"
+    r"|(?P<break>[-*_])(?:[ \t]*(?P=break)){2,}[ \t]*$)"
+)
+_TABLE_BLOCK = re.compile(r"^(?: {4}|\t)|" + _BLOCK_START.pattern)
+_ATX_START = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
+_SETEXT_LINE = re.compile(r" {0,3}(?:=+|-+)[ \t]*(?=\r?$)", re.M)
+_HARD_BREAK = re.compile(r"(?:(?<![ \t]) {2,}|(?<!\\)(?P<slashes>\\+))(?P<newline>\r?\n)(?=[ \t]*[^ \t\r\n])")
 
 # A fence can be the first block in a list item, on the marker's own line.
 LIST_FENCE_OPENER = (
@@ -119,7 +136,7 @@ def front_matter_end(text: str) -> int:
 
 
 def _label_key(label: str) -> str:
-    return " ".join(label.casefold().split())
+    return _LABEL_SPACE.sub(" ", label.casefold()).strip(" ")
 
 
 def _fragment_at(text: str, pos: int, fragments: set[str]) -> None:
@@ -134,10 +151,10 @@ def _heading_slug(title: str) -> str:
 
 def linked_headings(
     text: str, literals: list[tuple[int, int]], links: list[tuple[int, int]], fragments: set[str],
-) -> list[tuple[int, int]]:
-    """Protect headings whose generated anchors are used by same-file links."""
+) -> tuple[list[tuple[int, int]], dict[str, int]]:
+    """Return protected headings and the positions of linked heading titles."""
     if not fragments:
-        return []
+        return [], {}
     ends = [end for _, end in literals]
     targets = sorted((start, end) for start, end in links if text[start - 1:start] == "]" and text[start] in "([")
     target_starts = [start for start, _ in targets]
@@ -145,6 +162,7 @@ def linked_headings(
     suffixes: dict[str, int] = {}
     headings = []
     linked_keys = set()
+    heading_targets = {}
     for match in _HEADINGS.finditer(text):
         body = "atx" if match["atx"] is not None else "setext"
         i = bisect_right(ends, match.start())
@@ -178,8 +196,9 @@ def linked_headings(
         key = "".join(ch for ch in fold(unicodedata.normalize("NFKC", title)) if ch.isalnum())
         if slug in fragments:
             linked_keys.add(key)
+            heading_targets[slug] = start
         headings.append((match.start(), match.end(), key))
-    return [(start, end) for start, end, key in headings if key in linked_keys]
+    return [(start, end) for start, end, key in headings if key in linked_keys], heading_targets
 
 
 def _inline_end(text: str, opening: int) -> int | None:
@@ -193,9 +212,9 @@ def _inline_end(text: str, opening: int) -> int | None:
         depth = 0
         while pos < len(text):
             char = text[pos]
-            if char.isspace() or (char == ")" and depth == 0):
+            if _DESTINATION_BREAK.match(text, pos) or (char == ")" and depth == 0):
                 break
-            if char == "\\" and pos + 1 < len(text) and not text[pos + 1].isspace():
+            if char == "\\" and pos + 1 < len(text) and not _DESTINATION_BREAK.match(text, pos + 1):
                 pos += 2
                 continue
             if char == "(":
@@ -212,12 +231,95 @@ def _inline_end(text: str, opening: int) -> int | None:
     return pos + 1 if text[pos:pos + 1] == ")" else None
 
 
+class LinkRegion(NamedTuple):
+    opener: int
+    start: int
+    end: int
+    reference_target: tuple[str, str | None] | None = None
+
+
+class MarkdownStructure(NamedTuple):
+    links: list[LinkRegion]
+    heading_targets: dict[str, int]
+    footnote_counts: dict[str, int]
+    table_rows: dict[tuple[int, int], int]
+    hard_breaks: list[tuple[int, int]]
+
+
+def _table_width(row: str, pipes: tuple[int, ...]) -> int:
+    leading_pipe = pipes[0] == len(row) - len(row.lstrip(" \t"))
+    trailing_pipe = pipes[-1] == len(row.rstrip(" \t")) - 1
+    return len(pipes) + 1 - int(leading_pipe) - int(trailing_pipe)
+
+
+def markdown_tables(text: str, literals: list[tuple[int, int]]) -> tuple[list[tuple[int, int]], dict[tuple[int, int], int]]:
+    """Locate delimiter rows and column boundaries in ordinary pipe tables."""
+    spans: list[tuple[int, int]] = []
+    rows: dict[tuple[int, int], int] = {}
+    if "|" not in text:
+        return spans, rows
+
+    literal_ends = [end for _, end in literals]
+    header = None
+    in_table = False
+    for match in _TABLE_LINE.finditer(text):
+        start, end = match.span()
+        row = match[0]
+        literal = bisect_right(literal_ends, start)
+        covered = literal < len(literals) and literals[literal][0] <= start and literals[literal][1] >= end
+        if covered or not row.strip(" \t") or _TABLE_BLOCK.match(row):
+            header = None
+            in_table = False
+            continue
+
+        pipes = tuple(pipe.start() for pipe in _TABLE_PIPE.finditer(row) if pipe[0] == "|")
+        if in_table:
+            rows[start, end] = len(pipes)
+            spans.extend((start + at, start + at + 1) for at in pipes)
+            continue
+        if header and pipes and _TABLE_ALIGNMENT.fullmatch(row.strip(" \t").removeprefix("|").removesuffix("|")):
+            h_start, h_end, h_row, h_pipes = header
+            if _table_width(h_row, h_pipes) == _table_width(row, pipes):
+                spans.extend((h_start + at, h_start + at + 1) for at in h_pipes)
+                spans.append((start, end))
+                rows[h_start, h_end] = len(h_pipes)
+                rows[start, end] = len(pipes)
+                in_table = True
+        header = (start, end, row, pipes) if pipes else None
+    return spans, rows
+
+
+def markdown_hard_breaks(
+    text: str, literals: list[tuple[int, int]], table_rows: dict[tuple[int, int], int],
+) -> list[tuple[int, int]]:
+    """Find explicit breaks inside ordinary Markdown prose lines."""
+    literal_ends = [end for _, end in literals]
+    table_ends = {end for _, end in table_rows}
+    breaks = []
+    for match in _HARD_BREAK.finditer(text):
+        start, end = match.span()
+        slashes = match["slashes"]
+        if (slashes and len(slashes) % 2 == 0) or match.start("newline") in table_ends:
+            continue
+        literal = bisect_right(literal_ends, start)
+        if literal < len(literals) and literals[literal][0] < end:
+            continue
+        line = text.rfind("\n", 0, start) + 1
+        next_end = text.find("\n", end)
+        next_line = text[end:next_end if next_end != -1 else len(text)].rstrip("\r")
+        if ((slashes is None and not text[line:start].strip(" \t")) or _ATX_START.match(text, line)
+                or _BLOCK_START.match(next_line) or _SETEXT_LINE.match(text, end)):
+            continue
+        breaks.append((start, end))
+    return breaks
+
+
 def protected_links(
     text: str, literals: list[tuple[int, int]], citations: list[int],
-) -> tuple[list[tuple[int, int]], set[str]]:
-    """Return destination and reference spans. Ignore brackets inside existing literals."""
+) -> tuple[list[LinkRegion], set[str], dict[str, int]]:
+    """Return link regions, local fragments, and counts of footnote definitions by label."""
     if "[" not in text:
-        return [], set()
+        return [], set(), {}
     ends = [end for _, end in literals]
 
     def in_literal(at: int) -> bool:
@@ -225,17 +327,29 @@ def protected_links(
         return index < len(literals) and literals[index][0] <= at
 
     fragments: set[str] = set()
-    definitions = sorted(
-        (m.start(), m.end(), _label_key(m["label"]))
-        for pattern in (_REFERENCE, _FOOTNOTE)
-        for m in pattern.finditer(text)
-        if m["label"].strip() and not in_literal(m.start())
-    )
-    references = {label for _, _, label in definitions}
+    definitions = []
+    targets: dict[str, tuple[str, str | None]] = {}
     for match in _REFERENCE.finditer(text):
-        if not in_literal(match.start()):
+        label = _label_key(match["label"])
+        if not label or in_literal(match.start()):
+            continue
+        definitions.append((match.start(), match.end(), label))
+        if label not in targets:
+            # CommonMark resolves duplicate labels to the first definition.
+            target, title = match["target"], match["title"]
+            targets[label] = (target[1:-1] if target.startswith("<") else target,
+                              title[1:-1] if title is not None else None)
             _fragment_at(text, match.start("target"), fragments)
-    spans = [(start, end) for start, end, _ in definitions]
+    footnote_counts: dict[str, int] = {}
+    for match in _FOOTNOTE.finditer(text):
+        if in_literal(match.start()):
+            continue
+        label = _label_key(match["label"])
+        definitions.append((match.start(), match.end(), label))
+        footnote_counts[label] = footnote_counts.get(label, 0) + 1
+    definitions.sort()
+    references = {label for _, _, label in definitions}
+    spans = [LinkRegion(text.index("[", start, end), start, end) for start, end, _ in definitions]
     definition_ends = [end for _, end, _ in definitions]
     opening: list[int] = []
     skip_until = previous = 0
@@ -259,20 +373,24 @@ def protected_links(
             if text[right:right + 1] == "(":
                 end = _inline_end(text, right)
                 if end is not None:
-                    spans.append((right, end))
+                    spans.append(LinkRegion(left, right, end))
                     _fragment_at(text, _SPACE.match(text, right + 1).end(), fragments)
                     skip_until = end
                     continue
             if references:
                 following = _FOLLOWING_REF.match(text, right)
-                if following and _label_key(following[1] or text[left + 1:at]) in references:
-                    spans.append((right if following[1] else left, following.end()))
-                    skip_until = following.end()
-                    continue
-                if _label_key(text[left + 1:at]) in references:
-                    spans.append((left, right))
+                label = _label_key(text[left + 1:at])
+                if following:
+                    reference = _label_key(following[1]) if following[1] else label
+                    if reference in references:
+                        spans.append(LinkRegion(left, right if following[1] else left,
+                                                following.end(), targets.get(reference)))
+                        skip_until = following.end()
+                        continue
+                if label in references:
+                    spans.append(LinkRegion(left, left, right, targets.get(label)))
                     continue
             citation = bisect_right(citations, left)
             if citation < len(citations) and citations[citation] < at:
-                spans.append((left, right))
-    return spans, fragments
+                spans.append(LinkRegion(left, left, right))
+    return spans, fragments, footnote_counts

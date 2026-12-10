@@ -42,13 +42,26 @@ def fail(msg: str) -> None:
     raise SystemExit(1)
 
 
+def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields: dict[str, object] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate field {ascii(key)}")
+        fields[key] = value
+    return fields
+
+
+def load_json(path: Path):
+    try:
+        return json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_fields)
+    except (OSError, ValueError) as exc:
+        fail(f"{path.name}: {exc}")
+
+
 def load_rules() -> list[dict]:
     rules: list[dict] = []
     for path in sorted((CORPUS / "rules").glob("*.json")):
-        try:
-            rules.extend(json.loads(path.read_text(encoding="utf-8")))
-        except json.JSONDecodeError as exc:
-            fail(f"{path.name}: {exc}")
+        rules.extend(load_json(path))
     return rules
 
 
@@ -72,6 +85,8 @@ def validate(rules: list[dict], sources: dict, profiles: list[dict]) -> None:
             fail(f"{rid}: bad profile")
         if r["evidence_class"] not in ("sourced", "editorial_synthesis"):
             fail(f"{rid}: bad evidence_class")
+        if r["status"] not in ("draft", "reviewed"):
+            fail(f"{rid}: bad review status {r['status']!r}")
         if r["evidence_class"] == "sourced" and not r.get("evidence"):
             fail(f"{rid}: sourced rule without evidence")
         if r["evidence_class"] == "editorial_synthesis" and r["severity"] == "error":
@@ -90,8 +105,35 @@ def validate(rules: list[dict], sources: dict, profiles: list[dict]) -> None:
         for other in r.get("related", []) + r.get("conflicts", []):
             if other not in seen:
                 fail(f"{r['id']}: unknown related rule {other}")
-    if {p["id"] for p in profiles} != PROFILES - {"all"}:
+    if len(profiles) != len(PROFILES) - 1 or {p["id"] for p in profiles} != PROFILES - {"all"}:
         fail("profiles.json does not define exactly the eight profiles")
+
+
+def validate_spelling_tables(lexicon: dict) -> None:
+    variants: set[str] = set()
+    for name in ("variant_spellings", "variant_spellings_samiee"):
+        table = lexicon.get(name)
+        if not isinstance(table, dict):
+            fail(f"{name}.json: expected a spelling table")
+        for variant, forms in table.items():
+            if not variant.strip() or not isinstance(forms, list) or not forms or any(
+                not isinstance(form, str) or not form.strip() for form in forms
+            ):
+                fail(f"{name}.json: {variant!r} must list one or more nonblank spellings")
+            if variant in forms or len(forms) != len(set(forms)):
+                fail(f"{name}.json: {variant!r} lists an unchanged or duplicate spelling")
+            if variant in variants:
+                fail(f"{name}.json: {variant!r} is already in another spelling table")
+            variants.add(variant)
+    for name in ("variant_notes", "variant_review_exclusions"):
+        entries = lexicon.get(name)
+        if not isinstance(entries, dict):
+            fail(f"{name}.json: expected a spelling-note table")
+        for variant, note in entries.items():
+            if variant not in variants:
+                fail(f"{name}.json: {variant!r} has no matching spelling entry")
+            if not isinstance(note, str) or not note.strip():
+                fail(f"{name}.json: {variant!r} needs a nonblank note")
 
 
 def render_rule(r: dict, sources: dict) -> str:
@@ -130,11 +172,14 @@ def render_rule(r: dict, sources: dict) -> str:
 
 def main() -> None:
     rules = sorted(load_rules(), key=lambda r: r["id"])
-    sources_list = json.loads((CORPUS / "sources.json").read_text(encoding="utf-8"))
+    sources_list = load_json(CORPUS / "sources.json")
     sources = {s["id"]: s for s in sources_list}
-    profiles = json.loads((CORPUS / "profiles.json").read_text(encoding="utf-8"))
-    lexicon = {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in sorted((CORPUS / "lexicon").glob("*.json"))}
+    if len(sources) != len(sources_list):
+        fail("sources.json: duplicate source ID")
+    profiles = load_json(CORPUS / "profiles.json")
+    lexicon = {p.stem: load_json(p) for p in sorted((CORPUS / "lexicon").glob("*.json"))}
     validate(rules, sources, profiles)
+    validate_spelling_tables(lexicon)
 
     digest = hashlib.sha256(json.dumps([rules, profiles, sources_list, lexicon], ensure_ascii=False, sort_keys=True).encode()).hexdigest()[:10]
     pkg_version = re.search(r'^version = "([^"]+)"', (ROOT / "pyproject.toml").read_text(encoding="utf-8"), re.M).group(1)

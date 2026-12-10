@@ -43,7 +43,7 @@ def _doctor() -> dict[str, object]:
     return info
 
 
-def _read_text(path: str) -> str | None:
+def _read_text(path: str | Path) -> str | None:
     try:
         with open(path, encoding="utf-8", newline="") as fh:
             return fh.read()
@@ -54,22 +54,49 @@ def _read_text(path: str) -> str | None:
     return None
 
 
-def _write_revised(path: str, text: str) -> bool:
+def _unique_json_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    fields: dict[str, object] = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ValueError(f"duplicate field {ascii(key)}")
+        fields[key] = value
+    return fields
+
+
+def _output_state(destination: Path) -> tuple[int, ...] | None:
+    try:
+        entry = destination.lstat()
+    except FileNotFoundError:
+        return None
+    return (entry.st_dev, entry.st_ino, entry.st_mode, entry.st_size, entry.st_mtime_ns, entry.st_ctime_ns)
+
+
+def _write_revised(destination: Path, text: str, expected_state: tuple[int, ...] | None,
+                   *, original: str | None = None) -> bool:
     """Replace the output file only after the complete UTF-8 result has been written."""
     temporary: Path | None = None
     try:
-        destination = Path(path).resolve()
         with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", newline="", dir=destination.parent,
                                          prefix=".negaresh-", delete=False) as out:
             temporary = Path(out.name)
             out.write(text)
         if destination.is_file():
             temporary.chmod(stat.S_IMODE(destination.stat().st_mode))
+        if original is not None:
+            expected = original.encode("utf-8")
+            with destination.open("rb") as current:
+                if current.read(len(expected) + 1) != expected:
+                    print(f"negaresh: cannot write {destination}: the original changed during validation",
+                          file=sys.stderr)
+                    return False
+        if _output_state(destination) != expected_state:
+            print(f"negaresh: cannot write {destination}: the output changed during validation", file=sys.stderr)
+            return False
         os.replace(temporary, destination)
         temporary = None
         return True
     except OSError as exc:
-        print(f"negaresh: cannot write {path}: {exc.strerror}", file=sys.stderr)
+        print(f"negaresh: cannot write {destination}: {exc.strerror}", file=sys.stderr)
         return False
     finally:
         if temporary is not None:
@@ -142,9 +169,9 @@ def main(argv: list[str] | None = None) -> int:
             if raw is None:
                 return 2
             try:
-                spans = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                print(f"negaresh: invalid protected spans JSON: {exc.msg}", file=sys.stderr)
+                spans = json.loads(raw, object_pairs_hook=_unique_json_fields)
+            except ValueError as exc:
+                print(f"negaresh: invalid protected spans JSON: {exc}", file=sys.stderr)
                 return 2
         if (args.chunked or args.chunk_size is not None) and text:
             from .document import document_chunks, project_detected_spans
@@ -167,12 +194,10 @@ def main(argv: list[str] | None = None) -> int:
             outcomes = {"findings_omitted": 0, "auto_patch_set_omitted": 0}
             detected = mechanics.detect_protected(text)
             pieces = list(document_chunks(text, args.chunk_size or api.MAX_TEXT, manual, detected_spans=detected))
-            protected_document = [*manual, *(
-                {**span, "start": span["start"] + start, "end": span["end"] + start}
-                for start, _, protected in pieces for span in protected if span["kind"] == "document"
-            )]
+            # The full-text scan already knows about detected literals and
+            # quotations. Protection for their slices applies to chunk edits.
             advisories = iter(mechanics.document_advisory_findings(
-                text, context.profile_id, protected_document, detected_spans=detected,
+                text, context.profile_id, manual, detected_spans=detected,
             ))
             finding = next(advisories, None)
             spanning = []
@@ -212,14 +237,25 @@ def main(argv: list[str] | None = None) -> int:
         return 1 if is_error else 0
     elif args.cmd == "validate":
         from .textutil import revision_of
-        text = _read_text(args.file)
+        source = Path(args.file)
+        destination = None
+        output_state = None
+        if args.out:
+            try:
+                source = source.resolve()
+                destination = Path(args.out).resolve()
+                output_state = _output_state(destination)
+            except (OSError, RuntimeError) as exc:
+                print(f"negaresh: cannot resolve validation paths: {exc}", file=sys.stderr)
+                return 2
+        text = _read_text(source)
         raw = _read_text(args.patches)
         if text is None or raw is None:
             return 2
         try:
-            spec = json.loads(raw)
-        except json.JSONDecodeError as exc:
-            print(f"negaresh: {args.patches} is not valid JSON: {exc.msg}", file=sys.stderr)
+            spec = json.loads(raw, object_pairs_hook=_unique_json_fields)
+        except ValueError as exc:
+            print(f"negaresh: invalid edit plan JSON in {args.patches}: {exc}", file=sys.stderr)
             return 2
         if isinstance(spec, list):
             spec = {"patches": spec}
@@ -238,8 +274,9 @@ def main(argv: list[str] | None = None) -> int:
             env, is_error = api.call("validate_patches", payload)
         data = env.get("data") or {}
         valid = not is_error and env.get("status") == "ok" and data.get("valid") is True
-        if args.out and valid and isinstance(data.get("revised_text"), str):
-            if not _write_revised(args.out, data["revised_text"]):
+        if destination is not None and valid and isinstance(data.get("revised_text"), str):
+            if not _write_revised(destination, data["revised_text"], output_state,
+                                  original=text if destination == source else None):
                 return 2
             if hide_text:
                 data["revised_text"] = None

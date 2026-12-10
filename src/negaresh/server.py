@@ -85,8 +85,20 @@ def _rule_url(rule: dict[str, Any]) -> str:
     return f"{REPO_URL}/blob/v{__version__}/skills/negaresh/references/rules-{rule['category']}.md#{rule['id'].lower()}"
 
 
+def _rule_title(rule: dict[str, Any], *, bilingual: bool = False) -> str:
+    title = f"{rule['id']} {rule['title_fa']}"
+    if bilingual:
+        title += f" / {rule['title_en']}"
+    if rule["status"] == "draft":
+        title += " [پیش‌نویس]"
+    return title
+
+
 def _rule_text(rule: dict[str, Any], sources: dict[str, Any]) -> str:
+    status = "پیش‌نویس" if rule["status"] == "draft" else "بازبینی‌شده"
+    evidence_class = "منبع‌دار" if rule["evidence_class"] == "sourced" else "جمع‌بندی ویراستاری"
     lines = [f"{rule['id']} {rule['title_fa']} ({rule['title_en']})",
+             f"{status} · {evidence_class}",
              f"severity: {rule['severity']}; profiles: {', '.join(rule['profiles'])}", "", rule["guidance"]]
     for ex in rule.get("examples", []):
         note = f" ({ex['note']})" if ex.get("note") else ""
@@ -98,7 +110,8 @@ def _rule_text(rule: dict[str, Any], sources: dict[str, Any]) -> str:
         lines.append(f"* {exc}")
     for evidence in rule.get("evidence", []):
         source = sources.get(evidence["source"]) or {}
-        lines.append(f"{source.get('short') or evidence['source']}: {evidence['loc']}")
+        note = " (در انتظار مقابله با منبع اصلی)" if source.get("human_checked") is False else ""
+        lines.append(f"{source.get('short') or evidence['source']}: {evidence['loc']}{note}")
     return "\n".join(lines)
 
 
@@ -116,17 +129,22 @@ def _chatgpt_call(name: str, args: dict[str, Any]) -> types.CallToolResult:
         if err:
             return _text_result({"error": (env.get("error") or {}).get("message", "search failed")}, is_error=True)
         rules = (env.get("data") or {}).get("results") or []
-        return _text_result({"results": [{"id": r["id"], "title": f"{r['id']} {r['title_fa']} / {r['title_en']}",
+        return _text_result({"results": [{"id": r["id"], "title": _rule_title(r, bilingual=True),
                                           "url": _rule_url(r)} for r in rules]})
     rule_id = args.get("id")
     if not isinstance(rule_id, str) or not rule_id.strip():
         return _text_result({"error": "id must be a rule id string, such as STY-019"}, is_error=True)
     env, err = api.call("get_rule", {"rule_id": rule_id})
-    rule = None if err else (env.get("data") or {}).get("rule")
+    if err:
+        return _text_result({"error": (env.get("error") or {}).get("message", "fetch failed")}, is_error=True)
+    rule = (env.get("data") or {}).get("rule")
     if not rule:
         return _text_result({"error": f"no rule with id {rule_id}"}, is_error=True)
-    return _text_result({"id": rule["id"], "title": f"{rule['id']} {rule['title_fa']}", "text": _rule_text(rule, env["data"]["sources"]),
-                         "url": _rule_url(rule), "metadata": {"category": rule["category"], "severity": rule["severity"]}})
+    return _text_result({
+        "id": rule["id"], "title": _rule_title(rule), "text": _rule_text(rule, env["data"]["sources"]),
+        "url": _rule_url(rule),
+        "metadata": {key: rule[key] for key in ("category", "severity", "status", "evidence_class")},
+    })
 
 
 def build_server(chatgpt: bool = False) -> Server:

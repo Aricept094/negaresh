@@ -14,9 +14,11 @@ from collections import OrderedDict
 from contextvars import ContextVar
 from typing import Any
 
+from .markdown import MarkdownStructure
 from .textutil import revision_of
 
 MAX_HELD_TEXTS = 8
+_SELF_DELIMITED = {"html_markup", "markdown_hard_break", "markdown_table", "tab_separator"}
 # A remote (HTTP) server is shared by many clients and keeps no texts: one client could otherwise read back
 # or evict another client's text. The stdio server serves one client and keeps the last few texts.
 HOLD_ENABLED = ContextVar("hold_enabled", default=True)
@@ -87,8 +89,8 @@ class ProtectedRanges:
             if left >= right:
                 continue
             self.starts.append(left)
-            # A complete HTML tag or block already has its own delimiters.
-            if span.get("kind") != "html_markup":
+            # Markup and tabs already have their own boundaries.
+            if span.get("kind") not in _SELF_DELIMITED:
                 self.by_start[left] = self.by_end[right] = span
             longest = self.furthest[-1] if self.furthest and self.furthest[-1]["end"] >= right else span
             self.furthest.append(longest)
@@ -145,6 +147,8 @@ def validate(
     protected: list[dict[str, Any]],
     known_rule_ids: set[str],
     max_total: int,
+    *,
+    markdown_structure: MarkdownStructure | None = None,
 ) -> dict[str, Any]:
     issues: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
@@ -225,7 +229,7 @@ def validate(
             continue
         shift = shifts[bisect_right(ends, start)]
         left, right = start + shift, end + shift
-        needs_separator = sp.get("kind") != "html_markup"
+        needs_separator = sp.get("kind") not in _SELF_DELIMITED
         joined_left = needs_separator and start in edited_ends and left > 0 and not text[left - 1].isspace()
         joined_right = needs_separator and end in starts and right < len(text) and not text[right].isspace()
         if joined_left or joined_right or text[left:right] != original[start:end]:
@@ -234,5 +238,60 @@ def validate(
     if len(text) > max_total:
         out.update(valid=False, resolved_patches=[], issues=[{"code": "revised_text_too_long", "limit": max_total}])
         return out
+    if ordered and markdown_structure and (
+        markdown_structure.links or markdown_structure.heading_targets or markdown_structure.table_rows
+        or markdown_structure.hard_breaks
+    ):
+        from .mechanics import detect_protected_with_structure
+
+        _, revised_structure = detect_protected_with_structure(text)
+        revised_links = {(link.opener, link.end): link for link in revised_structure.links}
+        for link in markdown_structure.links:
+            revised_opener = link.opener + shifts[bisect_right(ends, link.opener)]
+            revised_end = link.end + shifts[bisect_right(ends, link.start)]
+            revised_link = revised_links.get((revised_opener, revised_end))
+            code = None
+            if revised_link is None:
+                code = "markdown_link_structure"
+            elif revised_link.reference_target != link.reference_target:
+                code = "markdown_reference_target"
+            if code:
+                out.update(valid=False, resolved_patches=[], issues=[
+                    {"code": code, "start": link.opener, "end": link.end},
+                ])
+                return out
+        for fragment, start in markdown_structure.heading_targets.items():
+            revised_start = start + shifts[bisect_right(ends, start)]
+            if revised_structure.heading_targets.get(fragment) != revised_start:
+                out.update(valid=False, resolved_patches=[], issues=[
+                    {"code": "markdown_heading_target", "fragment": fragment, "start": start},
+                ])
+                return out
+        # Readers disagree about which duplicate footnote wins. Keep existing
+        # identifiers unambiguous in case-insensitive readers as well.
+        for label, count in markdown_structure.footnote_counts.items():
+            if revised_structure.footnote_counts.get(label, 0) > count:
+                out.update(valid=False, resolved_patches=[], issues=[
+                    {"code": "markdown_footnote_duplicate", "label": label[1:]},
+                ])
+                return out
+        insertions = {p["start"]: p["after"] for p in ordered if p["start"] == p["end"]}
+        for (start, end), columns in markdown_structure.table_rows.items():
+            prefix = insertions.get(start, "").rsplit("\n", 1)[-1]
+            revised_start = start + shifts[bisect_right(ends, start)] - len(prefix)
+            revised_end = end + shifts[bisect_right(ends, end)]
+            if revised_structure.table_rows.get((revised_start, revised_end)) != columns:
+                out.update(valid=False, resolved_patches=[], issues=[
+                    {"code": "markdown_table_structure", "start": start, "end": end},
+                ])
+                return out
+        revised_breaks = set(revised_structure.hard_breaks)
+        for start, end in markdown_structure.hard_breaks:
+            shift = shifts[bisect_right(ends, start)]
+            if (start + shift, end + shift) not in revised_breaks:
+                out.update(valid=False, resolved_patches=[], issues=[
+                    {"code": "markdown_hard_break_structure", "start": start, "end": end},
+                ])
+                return out
     out.update(applied_patch_ids=[r["patch_id"] for r in ordered], reconstructed_revision=revision_of(text), revised_text=text)
     return out

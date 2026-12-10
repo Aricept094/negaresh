@@ -325,9 +325,24 @@ def test_intake_rules_stay_distinct_from_translation_review_and_table_format(tar
     assert env["data"]["results"][0]["id"] == target
 
 
+@pytest.mark.parametrize("target,question", [
+    ("INT-015", "در فصل سوم همان نمونه‌های کتاب انگلیسی را به همان ترتیب آورده‌اند ولی اثر را تألیفی معرفی کرده‌اند. چگونه موضوع را با نویسنده مطرح کنم؟"),
+    ("INT-015", "اگر دو متن فقط اصطلاحات رایج رشته را مشترک داشته باشند، می‌توان ادعا کرد یکی از دیگری اقتباس شده است؟"),
+    ("INT-007", "ترجمه روان است ولی احتمال می‌دهم یک بند از اصل جا افتاده باشد."),
+    ("INT-013", "اختلاف ویراست‌های متن مبدأ در مقابله چه اثری دارد؟"),
+])
+def test_adaptation_provenance_stays_distinct_from_review_of_a_declared_translation(target, question):
+    env, error = api.call("search_rules", {
+        "query": question, "context": {"profile_id": "academic"}, "limit": 1,
+    })
+    assert not error
+    assert env["data"]["results"][0]["id"] == target
+
+
 @pytest.mark.parametrize("query,expected", [
     ("قاعدهٔ GRM-044 دربارهٔ «تا» چه می‌گوید؟", ["GRM-044"]),
     ("شرح «ort‑۰۰۳» را بدهید.", ["ORT-003"]),
+    ("قاعدهٔ \u2066GRM\u200e-\u200f۰۴۴\u2069 چه می‌گوید؟", ["GRM-044"]),
     ("تفاوت INT-002 با GRM-۰۱۴ و دوباره int-002 چیست؟", ["INT-002", "GRM-014"]),
     ("این مورد را با GRM-۹۹۹ بررسی کن.", []),
 ])
@@ -354,12 +369,20 @@ def test_embedded_ids_respect_category_and_limit_and_accept_typographic_hyphens(
     assert not error and rule["data"]["rule"]["id"] == "GRM-028"
 
 
-def test_product_code_components_do_not_become_rule_citations():
+@pytest.mark.parametrize("code", ["pre-GRM-044-A", "pre-\u2066GRM-044\u2069-A"])
+def test_product_code_components_do_not_become_rule_citations(code):
     env, error = api.call("search_rules", {
-        "query": "کد دستگاه pre-GRM-044-A و فاصلهٔ اضافه",
+        "query": f"کد دستگاه {code} و فاصلهٔ اضافه",
     })
     assert not error and env["data"]["results"]
     assert all(r["match_rationale"] != "rule_id" for r in env["data"]["results"])
+
+
+@pytest.mark.parametrize("rule_id", ["\u2066GRM-۰۴۴\u2069", "GRM\u200e-\u200f۰۴۴"])
+def test_get_rule_accepts_copied_direction_controls(rule_id):
+    env, error = api.call("get_rule", {"rule_id": rule_id})
+    assert not error
+    assert env["data"]["rule"]["id"] == "GRM-044"
 
 
 @pytest.mark.parametrize("query,expected", [
@@ -373,8 +396,13 @@ def test_product_code_components_do_not_become_rule_citations():
     ("\u200e", "PUN-012"),
     ("\u00a0", "PUN-012"),
     ("\u202f", "PUN-012"),
+    ("«؛» را کجا بگذارم؟", "PUN-005"),
+    ('در متن فارسی "؟" را چطور بگذارم؟', "PUN-008"),
+    ("نشانهٔ `\u200c` برای چیست؟", "ORT-001"),
+    ("این نشانه “\u202f” چه کاربردی دارد؟", "PUN-012"),
+    ("فاصلهٔ « ... » با کلمهٔ قبلی چقدر باشد؟", "PUN-014"),
 ])
-def test_literal_symbol_lookup_on_both_search_interfaces(query, expected):
+def test_symbol_lookup_on_both_search_interfaces(query, expected):
     import json
     from negaresh.server import _chatgpt_call
 
@@ -388,6 +416,70 @@ def test_literal_symbol_lookup_on_both_search_interfaces(query, expected):
     assert json.loads(reply.content[0].text)["results"][0]["id"] == expected
 
 
+def test_two_quoted_symbols_take_precedence_over_context_and_question_punctuation():
+    env, error = api.call("search_rules", {
+        "query": "فرق «،» و «؛» چیست؟", "context_text": "نامه   رسید.", "limit": 2,
+    })
+    assert not error
+    assert {(r["id"], r["match_rationale"]) for r in env["data"]["results"]} == {
+        ("PUN-002", "alias"), ("PUN-005", "alias"),
+    }
+
+
+def test_punctuation_inside_a_quoted_sentence_is_not_a_symbol_lookup():
+    env, error = api.call("search_rules", {"query": "آیا «او آمد؛ بعد رفت.» جملهٔ مرکب است؟", "limit": 8})
+    assert not error
+    assert all(r["match_rationale"] != "alias" for r in env["data"]["results"])
+
+
+@pytest.mark.parametrize("query,variant,listed,source", [
+    ("املای درست اختاپوث چیست؟", "اختاپوث", "اختاپوس", "samiee-1386"),
+    ("«انقوزه» یا «انغوزه»؟", "انقوزه", "انغوزه", "samiee-1386"),
+    ("غلتیدن", "غلطیدن", "غلتیدن", "dastur-khat-1401"),
+])
+def test_spelling_search_uses_both_directions_of_source_tables(query, variant, listed, source):
+    env, error = api.call("search_rules", {"query": query, "context_text": "نامه   رسید.", "limit": 1})
+    assert not error
+    result = env["data"]["results"][0]
+    assert (result["id"], result["match_rationale"]) == ("ORT-042", "spelling_variant")
+    assert result["spelling_entries"] == [{"variant": variant, "listed_forms": [listed], "source": source}]
+
+
+def test_spelling_search_keeps_accepted_uses_and_source_disagreements():
+    accepted, _ = api.call("search_rules", {"query": "توالش", "limit": 1})
+    result = accepted["data"]["results"][0]
+    assert result["id"] == "ORT-045"
+    assert "پذیرفته" in result["spelling_entries"][0]["accepted_use"]
+    disagreement, _ = api.call("search_rules", {"query": "تاس‌کباب", "limit": 1})
+    result = disagreement["data"]["results"][0]
+    assert result["id"] == "ORT-042"
+    assert result["spelling_entries"][0]["listed_forms"] == ["طاس‌کباب"]
+    assert "سمیعی" in result["spelling_entries"][0]["source_note"]
+
+
+@pytest.mark.parametrize("variant,listed,page", [("تارم", "طارم", "۲۲۸"), ("تاس", "طاس", "۲۲۲")])
+def test_source_disagreements_are_discoverable_without_a_replacement(variant, listed, page):
+    for form in (variant, listed):
+        env, error = api.call("search_rules", {"query": form, "limit": 1})
+        assert not error
+        result = env["data"]["results"][0]
+        assert result["id"] == "ORT-042"
+        entry = result["spelling_entries"][0]
+        assert entry["variant"] == variant and entry["listed_forms"] == [listed]
+        assert f"ص {page}" in entry["source_note"]
+    checked, error = api.call("check_mechanics", {"text": f"در متن «{variant}» نوشته‌اند."})
+    assert not error
+    advice = [f for f in checked["data"]["findings"] if f["check"] == "M14"]
+    assert len(advice) == 1 and advice[0]["text"] == variant
+    assert advice[0]["action"] == "flag" and advice[0]["candidate_patch"] is None
+
+
+def test_prose_about_a_listed_word_does_not_raise_spelling_guidance_without_a_spelling_question():
+    env, error = api.call("search_rules", {"query": "فرق معنایی «اختاپوث» با ماهی چیست؟", "limit": 8})
+    assert not error
+    assert all("spelling_entries" not in r for r in env["data"]["results"])
+
+
 @pytest.mark.parametrize("target,question", [
     ("TRM-012", "سطح عنوان‌های فصل و زیرعنوان را چگونه مشخص کنم تا با تغییر قلم به هم نریزند؟"),
     ("TRM-013", "در نمایشگر فایل شمارهٔ ۴۰ را می‌بینم ولی روی خود صفحه ۳۲ چاپ شده است، در ارجاع درونی کدام شماره را بیاورم؟"),
@@ -398,3 +490,39 @@ def test_production_rules_distinguish_heading_structure_and_page_verification(ta
     env, error = api.call("search_rules", {"query": question, "context": {"profile_id": "professional"}, "limit": 1})
     assert not error
     assert env["data"]["results"][0]["id"] == target
+
+
+@pytest.mark.parametrize("target,depth,question", [
+    ("TRM-014", 1, "ارجاع احمدی ۱۳۹۸ در متن هست، اما در فهرست دو منبع با همین نام و سال داریم. نسخهٔ درست را چطور مشخص کنم؟"),
+    ("TRM-014", 2, "برای ارجاعی که در فهرست منابع مدخل ندارد چه کنم؟"),
+    ("TRM-014", 2, "در مقاله سال نقل‌شده ۱۴۰۱ است ولی در کتاب‌شناسی ۱۴۰۲ آمده است. کدام را درج کنم؟"),
+    ("TRM-003", 1, "نام نویسنده در جمله آمده است؛ آیا در ارجاع درون‌متنی نام را تکرار کنم؟"),
+    ("TRM-004", 1, "فهرست کتاب‌شناسی را بر اساس نام خانوادگی بچینم یا نام کتاب؟"),
+    ("INT-011", 1, "هر ارجاع باید چه نقشی در نوشته داشته باشد؟"),
+])
+def test_reference_matching_stays_distinct_from_citation_format_and_bibliography_order(target, depth, question):
+    env, error = api.call("search_rules", {"query": question, "context": {"profile_id": "academic"}, "limit": depth})
+    assert not error
+    assert target in [r["id"] for r in env["data"]["results"]]
+
+
+@pytest.mark.parametrize("question", [
+    "در چکیده به رحیمی ۱۴۰۲ استناد شده، ولی این اثر در فهرست مآخذ نیست. چه چیزی را از نویسنده بپرسم؟",
+    "تاریخ نشر در نشانیِ متن ۱۳۷۸ و در فهرست منابع برای همین اثر ۱۳۸۰ است. چطور آن را بررسی کنم؟",
+    "در منابع دو مقاله از یک پژوهشگر در یک سال دیده می‌شود؛ ارجاع به کدام مقاله است؟",
+    "An in-text citation uses a different year than the bibliography entry.",
+])
+def test_search_prioritizes_reference_mismatches_over_bibliography_format(question):
+    env, error = api.call("search_rules", {
+        "query": question, "context_text": "نامه   رسید.", "context": {"profile_id": "academic"}, "limit": 1,
+    })
+    assert not error
+    result = env["data"]["results"][0]
+    assert (result["id"], result["match_rationale"]) == ("TRM-014", "reference_mismatch")
+
+
+def test_multiple_publication_years_alone_do_not_imply_a_citation_mismatch():
+    question = "دو مدخل در کتاب‌شناسی سال ۱۳۸۰ و ۱۳۹۰ دارند. ترتیب مدخل‌ها به چه صورت است؟"
+    env, error = api.call("search_rules", {"query": question, "limit": 1})
+    assert not error
+    assert env["data"]["results"][0]["id"] == "TRM-004"

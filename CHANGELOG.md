@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.9
+
+- Expand the corpus to 201 rules, with 193 reviewed rules and eight drafts. The two new drafts cover attribution of direct adaptations and matching in-text citations to bibliography entries.
+- Return sourced spelling-table entries and usage notes in search. Improve retrieval for quoted punctuation, rule identifiers and cross-reference questions. Show draft and review status in the ChatGPT search and fetch tools.
+- Preserve Markdown table columns, explicit line breaks, reference bindings, heading anchors and footnote identifiers during patch validation. Preserve tabs in prose and tabular text.
+- Accept reviewed edits that span document chunks. Reject duplicate JSON fields in edit plans and check for changes to the output file before saving.
+- Refine checks for number separators, percent signs, quotations and spelling variants.
+
 ## 0.4.8
 
 - Add six source-backed draft rules covering citations, published corrections, translation editions, manuscript inventories, heading hierarchy, and proof-stage cross-references. The corpus now contains 199 rules, including 193 reviewed rules.

@@ -345,6 +345,9 @@ def test_heh_hamza_forms_count_as_one_style():
     ("۱۲۳۴.۵۶۷", "۱۲۳۴٫۵۶۷"),
     ("۱.۲۳۴٫۵۶", "۱٬۲۳۴٫۵۶"),
     ("۱,۲۳۴,۵۶۷", "۱٬۲۳۴٬۵۶۷"),
+    ("۱,۲۳۴,۵۶۷.۸۹", "۱٬۲۳۴٬۵۶۷٫۸۹"),
+    ("۱,۲۳۴،۵۶۷", None),
+    ("۱٬۲۳۴,۵۶۷٫۸۹", None),
     ("۱۲,۵", None),
     ("۰۰۷.۲۵", None),
 ])
@@ -366,10 +369,20 @@ def test_numeric_separator_advice_uses_the_entire_value(number, preferred):
     "در تاریخ: ۱۴۰۳.۱.۵ انجام شد.",
     "نسخهٔ v۲.۵ نصب شد.",
     "نسخهٔ ۱.۰۰۲.۰۰۳ نصب شد.",
+    "کد ۱۲.۵ در گزارش ثبت شد.",
+    "شناسهٔ آزمون ۱۲.۵ در جدول آمده است.",
+    "شمارۀ سفارش: ۱۲.۵ ثبت شد.",
+    "شماره‌ی سفارش: ۱۲.۵ ثبت شد.",
+    "كد: -۱۲.۵ در گزارش آمده است.",
     "رقم ۱٬۲۳۴٫۵۶ ثبت شد.",
 ])
 def test_numeric_separator_advice_preserves_identifiers_and_canonical_values(text):
     assert not [f for f in _check(text)["findings"] if f["check"] == "M03"]
+
+
+def test_numeric_separator_advice_keeps_measurements_after_a_label_editable():
+    findings = [f for f in _check("نتیجهٔ آزمایش: ۱۲.۵ میلی‌لیتر بود.")["findings"] if f["check"] == "M03"]
+    assert [(f["text"], f["candidate_patch"]["after"]) for f in findings] == [("۱۲.۵", "۱۲٫۵")]
 
 
 @pytest.mark.parametrize("number", ["۱۲3", "۱۲٫5", "١۲3", "1٬۲۳۴", "3۵%"])
@@ -574,6 +587,13 @@ def test_trailing_spaces_that_encode_a_markdown_line_break_survive(line_end, spa
     "باقی‌ماندهٔ ۵%۲ برابر ۱ است.",
     "باقی‌ماندهٔ ۵ % -۲ برابر ۱ است.",
     "نتیجهٔ ۶ % (۳ + ۲) برابر ۱ است.",
+    "نتیجهٔ ۶ % ((۳ + ۲)) برابر ۱ است.",
+    "در فرمول نتیجه = ۱۵ % denominator است.",
+    "در فرمول نتیجه = ۱۵ % (n + ۱) است.",
+    "در عبارت ۱۵ % β علامت عملگر است.",
+    "باقی‌ماندهٔ ۱۵ % divisor را حساب کنید.",
+    "در رابطهٔ ۱۵ % divisor = y، پاسخ را بنویسید.",
+    "عملگر ۱۵ % num_items را بررسی کنید.",
     "مقدار ۵ -۶ است.",
     "مقدار ۱۰^-۳ است.",
 ])
@@ -586,6 +606,23 @@ def test_standalone_minus_and_percent_still_receive_advice():
     assert [(f["text"], f["candidate_patch"]["after"]) for f in found] == [
         ("-", "\u200e−"), (" %", "٪"),
     ]
+
+
+@pytest.mark.parametrize("text,original", [
+    ("رشد ۱۵ % GDP ثبت شد.", " %"),
+    ("در بررسی افزایش ۱۵% CI گزارش شد.", "%"),
+    ("رشد ۱۵\u00a0% بود.", "\u00a0%"),
+    ("رشد ۱۵\u202f% بود.", "\u202f%"),
+])
+def test_percentage_advice_keeps_prose_percentages_editable(text, original):
+    found = [f for f in _check(text)["findings"] if f["check"] == "M03"]
+    assert [(f["text"], f["action"], f["candidate_patch"]["after"]) for f in found] == [
+        (original, "flag", "٪"),
+    ]
+
+
+def test_percentage_advice_does_not_consume_a_tab_between_table_cells():
+    assert not [f for f in _check("۱۵\t%\tگروه الف")["findings"] if f["check"] == "M03"]
 
 
 @pytest.mark.parametrize("text", [

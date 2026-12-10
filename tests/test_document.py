@@ -6,7 +6,7 @@ import sys
 import pytest
 
 from negaresh import api, mechanics
-from negaresh.document import document_chunks, validate_document
+from negaresh.document import _edge_spans, document_chunks, validate_document
 from negaresh.textutil import revision_of
 
 
@@ -35,6 +35,15 @@ def test_artificial_edges_do_not_create_automatic_edits(text, monkeypatch):
         assert not any(group["patches"] for group in plan["chunks"]), (text, limit)
         data = validate_document(text, plan)["data"]
         assert data["valid"] and data["revised_text"] == text
+
+
+@pytest.mark.parametrize("middle", ["ا" * 11000 + " ", "الف" + " " * 11000])
+@pytest.mark.parametrize("tail,end_adjustment", [("پیوست", 2), ("پیوست \t \n", 1)])
+def test_chunk_edge_protection_stops_at_the_nearest_separator(middle, tail, end_adjustment):
+    text = middle + tail
+    end = len(text) - end_adjustment
+    expected_start = len(middle) if end_adjustment == 2 else len(middle) + len("پیوست")
+    assert _edge_spans(text, 0, end) == [{"start": expected_start, "end": end, "kind": "chunk_edge"}]
 
 
 def test_repeated_chunk_ids_and_original_offsets(monkeypatch):
@@ -109,9 +118,80 @@ def test_output_failure_preserves_existing_file(tmp_path, monkeypatch):
     def denied(*args):
         raise PermissionError(13, "access denied")
     monkeypatch.setattr(cli.os, "replace", denied)
-    assert not cli._write_revised(str(target), "تازه")
+    assert not cli._write_revised(target, "تازه", cli._output_state(target))
     assert target.read_bytes() == b"old"
     assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+@pytest.mark.parametrize("source_state", ["unchanged", "changed", "removed"])
+def test_in_place_save_rechecks_the_original_before_replacing_it(tmp_path, monkeypatch, chunked, source_state):
+    from negaresh import cli
+
+    draft = tmp_path / "draft.txt"
+    plan = tmp_path / "plan.json"
+    original = "يك متن.\r\n"
+    concurrent = "متنِ تازهٔ نویسنده.\r\n".encode()
+    draft.write_bytes(original.encode())
+    edits = _plan(original, api.MAX_TEXT) if chunked else mechanics.check(original)["auto_patch_set"]
+    plan.write_text(json.dumps(edits), encoding="utf-8")
+    new_file = cli.tempfile.NamedTemporaryFile
+
+    def stage(*args, **kwargs):
+        if source_state == "changed":
+            draft.write_bytes(concurrent)
+        elif source_state == "removed":
+            draft.unlink()
+        return new_file(*args, **kwargs)
+
+    monkeypatch.setattr(cli.tempfile, "NamedTemporaryFile", stage)
+    monkeypatch.setattr(cli, "_out", lambda _: None)
+    status = cli.main(["validate", str(draft), str(plan), "--out", str(draft)])
+    if source_state == "removed":
+        assert status == 2
+        assert set(tmp_path.iterdir()) == {plan}
+    else:
+        assert status == (2 if source_state == "changed" else 0)
+        assert draft.read_bytes() == (concurrent if source_state == "changed"
+                                      else original.replace("يك", "یک").encode())
+        assert set(tmp_path.iterdir()) == {draft, plan}
+
+
+@pytest.mark.parametrize("output_state", ["unchanged", "created", "rewritten", "removed", "replaced"])
+def test_cli_preserves_concurrent_changes_to_separate_output(tmp_path, monkeypatch, capsys, output_state):
+    from negaresh import cli
+
+    draft, plan, out = (tmp_path / name for name in ("draft.txt", "plan.json", "out.txt"))
+    draft.write_bytes(b"validated text")
+    plan.write_bytes(b"[]")
+    if output_state != "created":
+        out.write_bytes(b"old output")
+    new_file = cli.tempfile.NamedTemporaryFile
+
+    def stage(*args, **kwargs):
+        if output_state in {"created", "rewritten"}:
+            out.write_bytes(b"newer output from another editor")
+        elif output_state == "removed":
+            out.unlink()
+        elif output_state == "replaced":
+            replacement = tmp_path / "replacement.txt"
+            replacement.write_bytes(b"new output")  # same size as the original
+            replacement.replace(out)
+        return new_file(*args, **kwargs)
+
+    monkeypatch.setattr(cli.tempfile, "NamedTemporaryFile", stage)
+    monkeypatch.setattr(cli, "_out", lambda _: None)
+    status = cli.main(["validate", str(draft), str(plan), "--out", str(out)])
+    if output_state == "unchanged":
+        assert status == 0 and out.read_bytes() == draft.read_bytes()
+    else:
+        assert status == 2 and "the output changed during validation" in capsys.readouterr().err
+        if output_state == "removed":
+            assert not out.exists()
+        else:
+            expected = b"new output" if output_state == "replaced" else b"newer output from another editor"
+            assert out.read_bytes() == expected
+    assert not list(tmp_path.glob(".negaresh-*"))
 
 
 def test_hidden_response_still_writes_requested_file(tmp_path):
@@ -122,6 +202,32 @@ def test_hidden_response_still_writes_requested_file(tmp_path):
                             capture_output=True, check=True)
     assert json.loads(result.stdout)["data"]["revised_text"] is None
     assert out.read_bytes() == draft.read_bytes()
+
+
+@pytest.mark.parametrize("raw,field", [
+    ('[{"patch_id":"p","start":0,"end":1,"before":"م","after":"م","after":"ب"}]', "after"),
+    ('{"patches":[],"patches":[{"patch_id":"p","start":0,"end":1,"before":"م","after":"ب"}]}', "patches"),
+    ('{"document_revision":"sha256:pending","chunks":[],"chunks":[]}', "chunks"),
+])
+def test_cli_rejects_duplicate_edit_plan_fields_before_writing(tmp_path, raw, field):
+    draft, spec, output = (tmp_path / name for name in ("draft.txt", "plan.json", "out.txt"))
+    draft.write_text("متن", encoding="utf-8")
+    spec.write_text(raw, encoding="utf-8")
+    output.write_bytes(b"existing output")
+    result = subprocess.run([sys.executable, "-m", "negaresh.cli", "validate", draft, spec, "--out", output],
+                            capture_output=True)
+    assert result.returncode == 2 and f"duplicate field '{field}'".encode() in result.stderr
+    assert output.read_bytes() == b"existing output"
+
+
+def test_cli_rejects_duplicate_protected_span_fields(tmp_path):
+    draft, spans = (tmp_path / name for name in ("draft.txt", "protections.json"))
+    draft.write_text("يك متن", encoding="utf-8")
+    spans.write_text('[{"locator":{"text":"يك","text":"متن"}}]', encoding="utf-8")
+    result = subprocess.run([sys.executable, "-m", "negaresh.cli", "check", draft, "--protect", spans, "--chunked"],
+                            capture_output=True)
+    assert result.returncode == 2 and b"duplicate field 'text'" in result.stderr
+    assert result.stdout == b""
 
 
 @pytest.mark.parametrize("chunked", [False, True])
@@ -168,9 +274,10 @@ def test_dense_protections_fit_chunk_api_without_gaps():
     assert all(set(range(sp["start"], sp["end"])) <= covered for sp in spans)
 
 
-def test_reference_target_remains_protected_when_definition_is_in_another_chunk(monkeypatch):
+@pytest.mark.parametrize("target", ["./كتاب.md", "./كتاب\u00a0من.md", "./كتاب\u202fمن.md"])
+def test_reference_target_remains_protected_when_definition_is_in_another_chunk(monkeypatch, target):
     monkeypatch.setattr(api, "MAX_TEXT", 44)
-    definition = "[يادداشت]: ./كتاب.md"
+    definition = f"[يادداشت]: {target}"
     text = "[يك گزارش][يادداشت] و يك یادداشت.\n\n" + definition
     plan = _plan(text, api.MAX_TEXT)
     assert len(plan["chunks"]) == 2
@@ -512,8 +619,12 @@ def test_direction_controls_keep_original_line_context_and_chunk_candidate_offse
 @pytest.mark.parametrize("limit", [6, 11, 17])
 @pytest.mark.parametrize("text", [
     "شمارهٔ سند ۱۲.۵ ثبت شد.",
+    "شناسهٔ آزمون ۱۲.۵ در جدول آمده است.",
+    "در ستون مقدار ۱,۲۳۴،۵۶۷ گزارش شد.",
     "این مبلغ ۱٬۲۳۴.۵۶ تومان است.",
     "رشد شاخص ۵ % در گزارش ثبت شد.",
+    "نتیجهٔ رابطه = ۱۵ % (n + ۱) است.",
+    "رشد شاخص ۵\u202f% در گزارش ثبت شد.",
     "قیمت و نرخ ۰,۱۲۳ ثبت شد.",
 ])
 def test_numeric_advice_uses_complete_values_and_original_labels(tmp_path, limit, text):
@@ -539,3 +650,187 @@ def test_numeric_advice_uses_complete_values_and_original_labels(tmp_path, limit
     assert sorted(actual + across, key=lambda finding: finding[:2]) == expected
     if limit == 6 and "۱٬۲۳۴.۵۶" in text:
         assert across
+
+
+@pytest.mark.parametrize("limit", [6, 11, 29])
+def test_spelling_advice_uses_complete_words_across_chunks(tmp_path, limit):
+    text = "ورغلنبیدن و اختاپوث و طوس و تاس‌کباب در گزارش بود.\n«اختاپوث در نقل‌قول» و `اختاپوث` در کد."
+    source = tmp_path / "source.txt"
+    source.write_bytes(text.encode())
+    checked = subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "check", source, "--chunk-size", str(limit)],
+        check=True, capture_output=True,
+    )
+    doc = json.loads(checked.stdout)
+
+    def absolute(finding, shift):
+        candidate = finding["candidate_patch"]
+        if candidate is not None:
+            candidate = {**candidate, "start": candidate["start"] + shift, "end": candidate["end"] + shift}
+        return (finding["start"] + shift, finding["end"] + shift, finding["text"], finding["action"],
+                finding["rule_ids"], finding["message"], candidate)
+
+    expected = [absolute(f, 0) for f in mechanics.check(text)["findings"] if f["check"] == "M14"]
+    assert [item[2] for item in expected] == ["ورغلنبیدن", "اختاپوث", "تاس‌کباب", "اختاپوث"]
+    assert all(item[3] == "flag" for item in expected)
+    actual = [
+        absolute(f, c["start"]) for c in doc["chunks"] for f in c["check"]["findings"] if f["check"] == "M14"
+    ]
+    spanning = [absolute(f, 0) for f in doc["spanning_findings"] if f["check"] == "M14"]
+    assert sorted(actual + spanning, key=lambda item: item[:2]) == expected
+    if limit == 6:
+        assert spanning
+
+
+def test_cli_applies_a_reviewed_spanning_candidate_with_chunk_edits(tmp_path):
+    original = "يك متن ۱٬۲۳۴.۵۶ تومان است.\r\n"
+    source, plan_file, output = (tmp_path / name for name in ("source.txt", "plan.json", "out.txt"))
+    source.write_bytes(original.encode())
+    command = [sys.executable, "-m", "negaresh.cli"]
+    checked = subprocess.run([*command, "check", source, "--chunk-size", "6"], capture_output=True, check=True)
+    doc = json.loads(checked.stdout)
+    finding = next(f for f in doc["spanning_findings"] if f["check"] == "M03" and f["candidate_patch"])
+    plan = {
+        "document_revision": doc["document_revision"], "protected_spans": doc["protected_spans"],
+        "chunks": [
+            {"start": c["start"], "end": c["end"], "validation_context": c["check"]["validation_context"],
+             "patches": c["check"]["auto_patch_set"]} for c in doc["chunks"]
+        ],
+        "document_patches": [{"patch_id": "decimal", **finding["candidate_patch"]}],
+    }
+    plan_file.write_text(json.dumps(plan), encoding="utf-8")
+    valid = subprocess.run([*command, "validate", source, plan_file, "--out", output], capture_output=True, check=True)
+    assert "document/decimal" in json.loads(valid.stdout)["data"]["applied_patch_ids"]
+    expected = "یک متن ۱٬۲۳۴٫۵۶ تومان است.\r\n".encode()
+    assert output.read_bytes() == expected
+
+    # A document patch must not replace the same characters as a chunk edit.
+    first = next(c for c in plan["chunks"] if c["patches"])
+    local = first["patches"][0]
+    plan["document_patches"].append({**local, "patch_id": "overlap",
+                                     "start": local["start"] + first["start"], "end": local["end"] + first["start"]})
+    plan_file.write_text(json.dumps(plan), encoding="utf-8")
+    invalid = subprocess.run([*command, "validate", source, plan_file, "--out", output], capture_output=True)
+    assert invalid.returncode == 1
+    assert json.loads(invalid.stdout)["data"]["issues"][0]["code"] == "overlap"
+    assert output.read_bytes() == expected
+
+
+@pytest.mark.parametrize("target,manual", [("نام", True), ("كتاب", False)])
+def test_document_patches_respect_protections_and_revision(target, manual):
+    from negaresh.patches import checked_revision
+
+    text = "نام سند در [گزارش](./كتاب.md) ذکر شد."
+    start = text.index(target)
+    end = start + len(target)
+    spans = [{"start": start, "end": end, "kind": "name"}] if manual else []
+    plan = {
+        "document_revision": checked_revision(text, spans), "protected_spans": spans, "chunks": [],
+        "document_patches": [{"patch_id": "p", "start": start, "end": end, "before": target, "after": "عنوان"}],
+    }
+    assert validate_document(text + "!", plan)["error"]["code"] == "revision_mismatch"
+    result = validate_document(text, plan)["data"]
+    assert not result["valid"] and result["issues"][0]["code"] == "protected_span"
+    assert result["revised_text"] is None
+
+
+def test_mixed_document_and_chunk_edits_recheck_the_final_link_structure():
+    text = "در X [يك گزارش](./كتاب.md) بخوانید."
+    start = text.index("X")
+    local = {"patch_id": "escape", "start": start, "end": start + 1, "before": "X", "after": "\\"}
+    spanning = {"patch_id": "space", "start": start + 1, "end": start + 2, "before": " ", "after": ""}
+    checked = mechanics.check(text)
+    chunk = {"start": 0, "end": len(text), "validation_context": checked["validation_context"], "patches": [local]}
+    plan = {"document_revision": revision_of(text), "chunks": [chunk], "document_patches": [spanning]}
+    assert validate_document(text, {**plan, "chunks": []})["data"]["valid"]
+    assert validate_document(text, {**plan, "document_patches": []})["data"]["valid"]
+    combined = validate_document(text, plan)["data"]
+    assert not combined["valid"]
+    assert combined["issues"][0]["code"] == "markdown_link_structure"
+    assert combined["revised_text"] is None
+
+
+def test_document_edit_cannot_redirect_a_reference_defined_in_another_chunk(monkeypatch):
+    monkeypatch.setattr(api, "MAX_TEXT", 45)
+    text = "یادداشت.\n\n[يك گزارش][منبع]\n\n[منبع]: ./نسخه-اول.md"
+    plan = _plan(text, api.MAX_TEXT)
+    assert len(plan["chunks"]) > 1
+    plan["document_patches"] = [{
+        "patch_id": "redirect", "start": 0, "end": 0, "before": "", "after": "[منبع]: ./نسخه-دوم.md\n\n",
+    }]
+    result = validate_document(text, plan)["data"]
+    assert result["issues"][0]["code"] == "markdown_reference_target"
+    assert result["revised_text"] is None
+
+
+def test_document_edit_preserves_the_target_of_a_link_in_a_different_chunk(monkeypatch):
+    monkeypatch.setattr(api, "MAX_TEXT", 50)
+    text = "# بخش\n\n" + "این توضیح در بند اصلی است.\n\n" * 3 + "[ارجاع](#بخش)"
+    plan = _plan(text, api.MAX_TEXT)
+    assert len(plan["chunks"]) > 2
+    plan["document_patches"] = [{
+        "patch_id": "heading", "start": 0, "end": 0, "before": "", "after": "# بخش\n\nبخش تازه.\n\n",
+    }]
+    result = validate_document(text, plan)["data"]
+    assert result["issues"] == [{"code": "markdown_heading_target", "fragment": "بخش", "start": 2}]
+    assert result["revised_text"] is None
+
+
+def test_document_edit_cannot_duplicate_a_footnote_in_another_chunk(monkeypatch):
+    monkeypatch.setattr(api, "MAX_TEXT", 45)
+    text = "گزارش نخست[^منبع].\n\n" + "توضیحی در بخش میانی.\n\n" * 3 + "[^منبع]: يك توضیح."
+    plan = _plan(text, api.MAX_TEXT)
+    assert len(plan["chunks"]) > 2
+    plan["document_patches"] = [{
+        "patch_id": "note", "start": 0, "end": 0, "before": "", "after": "[^منبع]: توضیح دیگر.\n\n",
+    }]
+    result = validate_document(text, plan)["data"]
+    assert result["issues"] == [{"code": "markdown_footnote_duplicate", "label": "منبع"}]
+    assert result["revised_text"] is None
+
+
+def test_chunked_cli_preserves_tabs_next_to_punctuation_and_empty_cells(tmp_path):
+    text = "يك نام\t؛ توضیح\t\r\n۱۵\t٪\t\r\nاين\t; ادامه\t\t\r\n"
+    source = tmp_path / "table.txt"
+    source.write_bytes(text.encode())
+    result = subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "check", source, "--chunk-size", "9", "--profile", "professional"],
+        capture_output=True, check=True,
+    )
+    doc = json.loads(result.stdout)
+    assert len(doc["chunks"]) > 3
+    plan = {
+        "document_revision": doc["document_revision"], "protected_spans": doc["protected_spans"],
+        "chunks": [
+            {"start": c["start"], "end": c["end"], "validation_context": c["check"]["validation_context"],
+             "patches": c["check"]["auto_patch_set"]} for c in doc["chunks"]
+        ],
+    }
+    validated = validate_document(text, plan)["data"]
+    assert validated["valid"] and validated["revised_text"] == text.replace("يك", "یک").replace("اين", "این")
+    at = text.index("\t")
+    plan["document_patches"] = [{"patch_id": "tab", "start": at, "end": at + 1, "before": "\t", "after": ""}]
+    assert validate_document(text, plan)["data"]["issues"][0]["code"] == "protected_span"
+
+
+def test_document_patch_preserves_table_columns_across_chunks(monkeypatch):
+    monkeypatch.setattr(api, "MAX_TEXT", 19)
+    text = "نام | مقدار\n:--- | ---:\nيك مورد | ۵\nيك نمونه | ۶"
+    plan = _plan(text, api.MAX_TEXT)
+    assert len(plan["chunks"]) > 2
+    revised = validate_document(text, plan)["data"]
+    assert revised["valid"] and revised["revised_text"] == text.replace("يك", "یک")
+    at = text.index("مورد")
+    plan["document_patches"] = [{"patch_id": "column", "start": at, "end": at, "before": "", "after": "|"}]
+    assert validate_document(text, plan)["data"]["issues"][0]["code"] == "markdown_table_structure"
+
+
+def test_document_edit_cannot_remove_a_hard_break_between_chunks(monkeypatch):
+    monkeypatch.setattr(api, "MAX_TEXT", 9)
+    text = "يك سطر  \r\nاين سطر دوم است."
+    plan = _plan(text, api.MAX_TEXT)
+    assert len(plan["chunks"]) > 2
+    assert validate_document(text, plan)["data"]["revised_text"] == text.replace("يك", "یک").replace("اين", "این")
+    at = text.index("\r\n")
+    plan["document_patches"] = [{"patch_id": "break", "start": at, "end": at + 2, "before": "\r\n", "after": ""}]
+    assert validate_document(text, plan)["data"]["issues"][0]["code"] == "protected_span"

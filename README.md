@@ -6,7 +6,7 @@
 
 A Persian (Farsi) writing guide for AI assistants and editors. It has three parts that work together or alone:
 
-- **A rule set**: 199 rules for Iranian standard Persian, including 193 reviewed rules and 6 drafts. They cover sentence structure and natural word order, verb tense and mood, paragraph flow, removing translated or machine-like Persian, grammar, usage, punctuation, numbers and citations, Academy orthography (نیم‌فاصله), and meaning preservation. Each rule has guidance and examples. The corpus marks 193 rules as sourced and 6 as editorial practice.
+- **A rule set**: 201 rules for Iranian standard Persian, including 193 reviewed rules and 8 drafts. They cover sentence structure and natural word order, verb tense and mood, paragraph flow, removing translated or machine-like Persian, grammar, usage, punctuation, numbers and citations, Academy orthography (نیم‌فاصله), and meaning preservation. Each rule has guidance and examples. The corpus marks 195 rules as sourced and 6 as editorial practice.
 - **A skill** (standard Agent Skills `SKILL.md` folder) for Claude, Codex and other agents: how to write, copyedit, proofread or naturalize (روان‌سازی) a Persian text with the rules.
 - **An MCP server** (stdio and Streamable HTTP) for Claude, ChatGPT, Codex, Gemini CLI, Cursor, VS Code and any MCP client: deterministic checks (Arabic letters and letters of other languages, digits and number separators, spacing, half-spaces, quotes, invisible direction marks, variant spellings, listed calques, and sentence shapes typical of machine Persian), rule search, and validation of edits before they are applied.
 
@@ -124,7 +124,7 @@ uvx negaresh serve
 
 ### Claude Code (plugin)
 
-The plugin installs the skill. It starts no server: when a check is needed, the skill runs `uvx --from "negaresh>=0.4.8" negaresh check` or `… validate`, which exits as soon as it is done. The version floor makes uv fetch a CLI that includes the reviewed rule set and spelling corrections. In Claude Code:
+The plugin installs the skill. It starts no server: when a check is needed, the skill runs `uvx --from "negaresh>=0.4.9" negaresh check` or `… validate`, which exits as soon as it is done. The version floor makes uv fetch a CLI that includes the reviewed rule set and spelling corrections. In Claude Code:
 
 ```
 /plugin marketplace add Aricept094/negaresh
@@ -242,21 +242,37 @@ The diagnostic output includes the installed package, corpus, and mechanics revi
 negaresh check draft.txt --profile academic
 ```
 
-For names, quoted passages, or other protected text, pass `--protect spans.json` to `check`. The file contains a JSON list such as `[{"locator":{"text":"نام دقیق"},"kind":"name"}]`. Offsets and locators refer to the full input file. For a long document, add `--chunked`. Chunking prefers whole paragraphs with LF or CRLF line endings. The checker uses the original document for number formatting, digit-script consistency, ezafe consistency, bracket balance, direction controls, listed expressions, and sentence patterns. Repetition checks count occurrences in the original paragraph even when it must be split. A finding that crosses a chunk boundary appears in `spanning_findings` with document-relative offsets. The result reports `truncated`, `findings_omitted`, and `auto_patch_set_omitted` for the whole document. If any entries were omitted, use `--chunk-size 1000` or a smaller limit to check with more, shorter chunks. Save the returned `document_revision` and `protected_spans`. Each item in `chunks` gives its original document offsets, exact `original_text`, and the usual `check` result with chunk-relative offsets. Use each item’s text and validation context together when validating its edits. Fragments of an oversized quote or code block are protected through validation. Markdown link destinations and reference identifiers, including footnote identifiers, are preserved even when the definition is in another chunk. The visible link text and footnote prose remain editable. A complete YAML metadata block at the beginning of a Markdown document is also protected. HTML tags, attributes, and comments are protected along with the contents of HTML code, preformatted, script, and style blocks. The checker also preserves dollar-delimited formulas, Pandoc citation keys and explicit anchor attributes. Simple Markdown headings are preserved when a same-file link relies on their generated anchor.
+For names, quoted passages, or other protected text, pass `--protect spans.json` to `check`. The file contains a JSON list such as `[{"locator":{"text":"نام دقیق"},"kind":"name"}]`. Offsets and locators refer to the full input file. For a long document, add `--chunked`. Chunking prefers whole paragraphs with LF or CRLF line endings. The checker uses the original document for number formatting, digit-script consistency, ezafe consistency, bracket balance, direction controls, spelling variants, listed expressions, and sentence patterns. Repetition checks count occurrences in the original paragraph even when it must be split. A finding that crosses a chunk boundary appears in `spanning_findings` with document-relative offsets. The result reports `truncated`, `findings_omitted`, and `auto_patch_set_omitted` for the whole document. If any entries were omitted, use `--chunk-size 1000` or a smaller limit to check with more, shorter chunks. Save the returned `document_revision` and `protected_spans`. Each item in `chunks` gives its original document offsets, exact `original_text`, and the usual `check` result with chunk-relative offsets. Use each item’s text and validation context together when validating its edits. Fragments of an oversized quote or code block are protected through validation. Markdown link destinations and reference identifiers, including footnote identifiers, are preserved even when the definition is in another chunk. The visible link text and footnote prose remain editable. A complete YAML metadata block at the beginning of a Markdown document is also protected. HTML tags, attributes, and comments are protected along with the contents of HTML code, preformatted, script, and style blocks. The checker also preserves dollar-delimited formulas, Pandoc citation keys and explicit anchor attributes. Simple Markdown headings are preserved when a same-file link relies on their generated anchor.
 
 ```bash
 negaresh validate draft.txt patches.json --out revised.txt
 ```
 
+Before saving, the CLI checks whether the destination was created, removed, or modified during validation. For an in-place save, use the source path as `--out`. The CLI also checks that its bytes still match the original it validated.
+
+Existing tabs are protected as separators, including tabs before punctuation and tabs that mark empty cells at the end of a row. Text beside them remains editable.
+
+For Markdown pipe tables with a matching header and alignment row, validation preserves column separators and alignment while allowing edits within cells.
+
+In Markdown prose, validation preserves explicit line breaks written with two or more trailing spaces or an unescaped backslash.
+
 For edits saved after a check, put `text_revision` and `protected_spans` from its `data.validation_context` in `patches.json` alongside `patches`. A change anywhere in the draft then fails validation. A bare list validates against the file supplied at invocation.
 
+The CLI rejects duplicate field names in patch plans and protected-span JSON files.
+
 For a chunked document, use the same validate command with a JSON object containing the saved `document_revision`, `protected_spans` and a `chunks` list. For each chunk you edit, copy its `start`, `end`, and `check.validation_context` (as `validation_context`) and add a `patches` list containing the edits you reviewed. Omit untouched chunks. The command checks the whole document revision, validates the selected edits together, and writes the rebuilt document only after all checks pass. Saved chunk offsets remain usable after chunking changes if the original text and protection context still match.
+
+To apply a reviewed `candidate_patch` from `spanning_findings`, add it to the plan’s `document_patches` list with a unique `patch_id`. Keep its document-relative offsets. Use `"chunks": []` if all your edits are in `document_patches`. Validation checks the document patches together with any chunk patches for overlap and protected text.
+
+Validation also rechecks Markdown link structure after combining edits. An edit to the visible label can pass while an edit that detaches that label from its destination fails. Introducing an earlier reference definition also fails when it changes an existing link’s destination or title. Validation also rejects edits that redirect a generated heading anchor or add a duplicate definition for an existing footnote ID.
 
 ```bash
 negaresh search "نیم‌فاصله می"
 ```
 
-For a broad topic, add the sentence you are editing so search can rank more specific rules. MCP clients can pass the same sentence as `context_text` to `search_rules`. Use `--profile`, `--category`, or `--limit` to set the register, restrict the rule category, or cap the result count. Use a rule ID on its own or cite one or more rule IDs in a question. Search returns the cited rules in the order you mention them. You can also paste a punctuation mark or an invisible character such as a half-space to look up its rule.
+For a broad topic, add the sentence you are editing so search can rank more specific rules. MCP clients can pass the same sentence as `context_text` to `search_rules`. Use `--profile`, `--category`, or `--limit` to set the register, restrict the rule category, or cap the result count. Use a rule ID on its own or cite one or more rule IDs in a question. Search returns the cited rules in the order you mention them. You can also paste a punctuation mark or an invisible character such as a half-space on its own, or quote it in a question such as «؛» را کجا بگذارم؟
+
+Search for a listed spelling on its own or ask a spelling question such as «انقوزه» یا «انغوزه»؟. The CLI and `search_rules` include matching table entries, their sources, and any notes about accepted uses or differences between sources.
 
 ```bash
 negaresh search "نشانه گذاری" --context "نامه   رسید." --category punctuation --limit 3

@@ -17,17 +17,22 @@ _PARAGRAPH_BREAK = re.compile(r"\r?\n[ \t]*\r?\n")
 
 def _edge_spans(text: str, start: int, end: int) -> list[dict[str, Any]]:
     """Preserve partial words and trailing spaces created by artificial boundaries."""
-    chunk = text[start:end]
     spans = []
-    if start and not text[start - 1].isspace() and not chunk[0].isspace():
-        prefix = re.match(r"\S+", chunk)
-        spans.append((0, prefix.end()))
+    if start and not text[start - 1].isspace() and not text[start].isspace():
+        stop = start + 1
+        while stop < end and not text[stop].isspace():
+            stop += 1
+        spans.append((0, stop - start))
     if end < len(text):
-        suffix = re.search(r"[ \t]+\Z", chunk)
-        if suffix is None and not text[end].isspace() and not chunk[-1].isspace():
-            suffix = re.search(r"\S+\Z", chunk)
-        if suffix is not None:
-            spans.append(suffix.span())
+        stop = end
+        if text[end - 1] in " \t":
+            while stop > start and text[stop - 1] in " \t":
+                stop -= 1
+        elif not text[end].isspace() and not text[end - 1].isspace():
+            while stop > start and not text[stop - 1].isspace():
+                stop -= 1
+        if stop < end:
+            spans.append((stop - start, end - start))
     return [{"start": a, "end": b, "kind": "chunk_edge"} for a, b in sorted(set(spans))]
 
 
@@ -127,6 +132,7 @@ class _ChunkEdits(api._Strict):
 class _DocumentEdits(api.ProtectedSpansInput):
     document_revision: str = Field(pattern=r"^sha256:[0-9a-f]{64}(:spans:[0-9a-f]{64})?$")
     chunks: list[_ChunkEdits]
+    document_patches: list[api.Patch] = Field(default_factory=list, max_length=256)
     include_revised_text: bool = True
 
 
@@ -138,7 +144,8 @@ def validate_document(text: str, specification: dict[str, Any]) -> dict[str, Any
         fields = [{"field": ".".join(str(k) for k in e["loc"]), "problem": e["type"]} for e in exc.errors()[:12]]
         return api.envelope("invalid_input", {"fields": fields}, error={
             "code": "argument_validation", "message": "Invalid document edit plan.",
-            "suggested_action": "Each chunk needs start, end, validation_context and patches.", "retryable": True})
+            "suggested_action": "Each chunk needs start, end, validation_context and patches. Document patches use the original document.",
+            "retryable": True})
     if revision_of(text) != plan.document_revision.partition(":spans:")[0]:
         return api._error("invalid_input", "revision_mismatch", "The document changed after it was checked.",
                           "Check the current document and review its patches.")
@@ -165,8 +172,8 @@ def validate_document(text: str, specification: dict[str, Any]) -> dict[str, Any
         seen_starts.add(group.start)
         previous_end = group.end
 
-    combined = []
-    detected = mechanics.detect_protected(text)
+    combined = [{**patch.model_dump(), "patch_id": f"document/{patch.patch_id}"} for patch in plan.document_patches]
+    detected, structure = mechanics.detect_protected_with_structure(text)
     protected = [*manual, *detected]
     current_spans = {}
     for start, chunk, spans in document_chunks(text, api.MAX_TEXT, manual, detected_spans=detected):
@@ -177,7 +184,7 @@ def validate_document(text: str, specification: dict[str, Any]) -> dict[str, Any
         if start in seen_starts:
             current_spans[start, start + len(chunk)] = spans
     rule_ids = set(load().rules)
-    max_size = len(text)
+    max_size = len(text) + (api.MAX_TEXT if plan.document_patches else 0)
     for group in groups:
         start, end = group.start, group.end
         chunk = text[start:end]
@@ -197,8 +204,12 @@ def validate_document(text: str, specification: dict[str, Any]) -> dict[str, Any
             return api._error("invalid_input", "protected_spans_mismatch", f"Protections differ at offset {start}.",
                               "Use the validation context returned for this chunk.")
 
-        spans = [*resolved, *_edge_spans(text, start, end)]
-        protected.extend({**sp, "start": sp["start"] + start, "end": sp["end"] + start} for sp in spans)
+        edges = _edge_spans(text, start, end)
+        spans = [*resolved, *edges]
+        # A reviewed document edit can cross a split word. Keep actual saved
+        # protections in the final pass and enforce artificial edges locally.
+        document_spans = [sp for sp in resolved if sp not in edges] if plan.document_patches else spans
+        protected.extend({**sp, "start": sp["start"] + start, "end": sp["end"] + start} for sp in document_spans)
         result = patches.validate(chunk, [p.model_dump() for p in group.patches],
                                   [*spans, *project_detected_spans(detected, start, end)], rule_ids, api.MAX_TEXT * 2)
         if not result["valid"]:
@@ -207,7 +218,7 @@ def validate_document(text: str, specification: dict[str, Any]) -> dict[str, Any
             combined.append({**local, "start": start + local["start"], "end": start + local["end"],
                              "patch_id": f"{start}/{local['patch_id']}"})
         max_size += 2 * api.MAX_TEXT - len(chunk)
-    result = patches.validate(text, combined, protected, rule_ids, max_size)
+    result = patches.validate(text, combined, protected, rule_ids, max_size, markdown_structure=structure)
     if not plan.include_revised_text:
         result["revised_text"] = None
     return api.envelope("ok", result)

@@ -11,7 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from . import SCHEMA_VERSION, __version__, mechanics, patches
 from .corpus import load
 from .search import search
-from .textutil import canonical_rule_id, revision_of
+from .textutil import RULE_ID_INPUT_PATTERN, canonical_rule_id, revision_of
 
 MAX_TEXT = 12000
 ProfileId = Literal[
@@ -94,7 +94,7 @@ class SearchRulesInput(_Strict):
 
 
 class GetRuleInput(_Strict):
-    rule_id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9۰-۹٠-٩._‐‑–-]+$")
+    rule_id: str = Field(min_length=1, max_length=80, pattern=RULE_ID_INPUT_PATTERN)
 
 
 class GetProfileInput(_Strict):
@@ -150,7 +150,8 @@ def search_rules(args: SearchRulesInput) -> dict[str, Any]:
         "backend": "in_memory_scan",
         "results": [{**_summary(h["rule"]), "match_rationale": h["match_rationale"],
                      "applies_to_profile": h["applies_to_profile"],
-                     **({"matched_example": h["matched_example"]} if h.get("matched_example") else {})} for h in hits],
+                     **({"matched_example": h["matched_example"]} if h.get("matched_example") else {}),
+                     **({"spelling_entries": h["spelling_entries"]} if h.get("spelling_entries") else {})} for h in hits],
         "returned_count": len(hits),
         "coverage_note": "قاعده‌ای که بازیابی شده لزوماً بر متن شما صدق نمی‌کند؛ شرایط و استثناها را بخوانید. "
                          "نیافتن قاعده به معنای درست بودن عبارت نیست.",
@@ -235,8 +236,9 @@ def validate_patches(args: ValidatePatchesInput) -> dict[str, Any]:
         if patches.checked_revision(original, spans) != args.text_revision:
             return _error("invalid_input", "protected_spans_mismatch", "Protected spans differ from the checked spans.",
                           "Pass the validation_context returned by check_mechanics.")
-    spans = [*spans, *mechanics.detect_protected(original)]
-    result = patches.validate(original, [p.model_dump() for p in args.patches], spans, set(load().rules), MAX_TEXT * 2)
+    detected, structure = mechanics.detect_protected_with_structure(original)
+    result = patches.validate(original, [p.model_dump() for p in args.patches], [*spans, *detected],
+                              set(load().rules), MAX_TEXT * 2, markdown_structure=structure)
     if not args.include_revised_text:
         result["revised_text"] = None
     return envelope("ok", result)

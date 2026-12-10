@@ -1,7 +1,10 @@
 import asyncio
 import json
 import os
+import shutil
+import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -25,6 +28,30 @@ def test_corpus_shape():
     assert len(CORPUS.profiles) == 8
     ids = list(CORPUS.rules)
     assert len(ids) == len(set(ids))
+
+
+@pytest.mark.parametrize("relative,needle,replacement,diagnostic", [
+    ("lexicon/variant_notes.json", "{", '{"آزوقه": "duplicate",', "duplicate field"),
+    ("lexicon/variant_notes.json", "{", '{"واژهٔ بی‌مدخل": "note",', "has no matching spelling entry"),
+    ("lexicon/variant_review_exclusions.json", "{", '{"واژهٔ بی‌مدخل": "note",', "has no matching spelling entry"),
+    ("lexicon/variant_spellings.json", "{", '{"واژهٔ آزمایشی": [],', "must list one or more nonblank spellings"),
+    ("lexicon/variant_spellings_samiee.json", "{", '{"آزوقه": ["آذوقه"],', "is already in another spelling table"),
+    ("rules/integrity.json", '"status": "reviewed"', '"status": "reveiwed"', "bad review status"),
+])
+def test_corpus_build_rejects_inconsistent_author_data_before_writing(tmp_path, relative, needle, replacement, diagnostic):
+    root = Path(__file__).resolve().parents[1]
+    shutil.copytree(root / "corpus", tmp_path / "corpus")
+    (tmp_path / "tools").mkdir()
+    shutil.copyfile(root / "tools" / "build.py", tmp_path / "tools" / "build.py")
+    shutil.copyfile(root / "pyproject.toml", tmp_path / "pyproject.toml")
+    input_file = tmp_path / "corpus" / relative
+    text = input_file.read_text(encoding="utf-8")
+    assert needle in text
+    input_file.write_text(text.replace(needle, replacement, 1), encoding="utf-8")
+    result = subprocess.run([sys.executable, str(tmp_path / "tools" / "build.py")],
+                            capture_output=True, env={**os.environ, "PYTHONUTF8": "1"})
+    assert result.returncode == 1 and diagnostic.encode() in result.stderr
+    assert not (tmp_path / "src" / "negaresh" / "data" / "corpus.json").exists()
 
 
 def test_arabic_letters_and_spacing():
@@ -171,6 +198,35 @@ def test_http_mode_offers_chatgpt_search_and_fetch():
     asyncio.run(asyncio.sleep(0))
 
 
+@pytest.mark.parametrize("rid,status,evidence_class,summary", [
+    ("INT-015", "draft", "sourced", "پیش‌نویس · منبع‌دار"),
+    ("TRM-003", "reviewed", "sourced", "بازبینی‌شده · منبع‌دار"),
+    ("INT-004", "reviewed", "editorial_synthesis", "بازبینی‌شده · جمع‌بندی ویراستاری"),
+])
+def test_chatgpt_results_keep_review_and_evidence_status(rid, status, evidence_class, summary):
+    from negaresh import server
+
+    result = json.loads(server._chatgpt_call("search", {"query": rid}).content[0].text)["results"][0]
+    document = json.loads(server._chatgpt_call("fetch", {"id": rid}).content[0].text)
+    assert result["id"] == document["id"] == rid
+    assert ("[پیش‌نویس]" in result["title"]) == (status == "draft")
+    assert ("[پیش‌نویس]" in document["title"]) == (status == "draft")
+    assert document["metadata"]["status"] == status
+    assert document["metadata"]["evidence_class"] == evidence_class
+    assert summary in document["text"].splitlines()
+
+
+def test_chatgpt_rule_text_marks_a_source_awaiting_original_check():
+    from negaresh import server
+
+    rule = CORPUS.rules["INT-015"]
+    source = rule["evidence"][0]["source"]
+    references = {source: {**CORPUS.sources[source], "human_checked": False}}
+    text = server._rule_text(rule, references)
+    assert "در انتظار مقابله با منبع اصلی" in text
+    assert rule["evidence"][0]["loc"] in text
+
+
 def test_check_is_linear_on_hostile_input():
     import time
 
@@ -242,6 +298,9 @@ def test_chatgpt_tools_report_bad_input_as_errors():
     assert server._chatgpt_call("search", {}).is_error
     assert server._chatgpt_call("search", {"query": "x" * 600}).is_error
     assert server._chatgpt_call("fetch", {"id": 5}).is_error
+    invalid_unicode = server._chatgpt_call("fetch", {"id": "\ud83d"})
+    assert invalid_unicode.is_error
+    assert "error" in json.loads(invalid_unicode.content[0].text.encode("utf-8"))
     found = json.loads(server._chatgpt_call("search", {"query": "نیم‌فاصله"}).content[0].text)
     assert "#" in found["results"][0]["url"]
 

@@ -225,6 +225,8 @@ def test_inline_code_uses_matching_backtick_runs_and_can_span_lines(literal):
     r"./پوشه/كتاب\(قدیم\).md",
     "\n  ./پوشه/كتاب.md\n",
     "./پوشه/كتاب.md\n  \"عنوان\"\n",
+    "./پوشه/كتاب\u00a0من.md",
+    "./پوشه/كتاب\u202fمن.md",
 ])
 def test_markdown_destinations_are_protected_but_labels_can_be_revised(target):
     text = f"[يك گزارش]({target}) و يك نکته."
@@ -244,14 +246,73 @@ def test_markdown_destinations_are_protected_but_labels_can_be_revised(target):
     assert blocked["data"]["issues"][0]["code"] == "protected_span"
 
 
-def test_references_and_definition_preserve_the_same_label():
-    text = "[يك گزارش][منبع يك] و [منبع يك][] و [منبع يك].\n\n[منبع يك]: ./كتاب.md"
+@pytest.mark.parametrize("target", ["./كتاب.md", "./كتاب\u00a0من.md", "./كتاب\u202fمن.md"])
+def test_references_and_definition_preserve_the_same_label(target):
+    text = f"[يك گزارش][منبع يك] و [منبع يك][] و [منبع يك].\n\n[منبع يك]: {target}"
     checked, _ = api.call("check_mechanics", {"text": text})
     data = checked["data"]
     result, _ = api.call("validate_patches", {
         **data["validation_context"], "original_text": text, "patches": data["auto_patch_set"],
     })
     assert result["data"]["revised_text"] == text.replace("يك گزارش", "یک گزارش")
+
+
+@pytest.mark.parametrize("text,anchor,before,after", [
+    ("[يك گزارش](./كتاب.md)", "[", "[", ""),
+    ("[يك گزارش][منبع]\n\n[منبع]: ./كتاب.md", "[", "[", ""),
+    ("[يك گزارش](https://example.org/docs)", "[", "", "\\"),
+    ("[يك گزارش](./كتاب.md)", "گزارش", "", "\n\n"),
+])
+def test_validation_preserves_link_structure_as_well_as_the_destination(text, anchor, before, after):
+    checked = mechanics.check(text)
+    start = text.index(anchor)
+    result, error = api.call("validate_patches", {
+        **checked["validation_context"], "original_text": text,
+        "patches": [{"patch_id": "label", "start": start, "end": start + len(before),
+                     "before": before, "after": after}],
+    })
+    assert not error
+    assert result["data"]["issues"] == [{"code": "markdown_link_structure", "start": 0,
+                                         "end": checked["detected_protected_spans"][0]["end"]}]
+    assert result["data"]["revised_text"] is None
+
+
+def test_reference_definition_can_still_take_valid_markdown_indentation():
+    text = "[گزارش][منبع]\n\n[منبع]: ./كتاب.md"
+    checked = mechanics.check(text)
+    start = text.index("[منبع]:")
+    result, error = api.call("validate_patches", {
+        **checked["validation_context"], "original_text": text,
+        "patches": [{"patch_id": "indent", "start": start, "end": start, "before": "", "after": "  "}],
+    })
+    assert not error and result["data"]["valid"]
+    assert result["data"]["revised_text"] == text[:start] + "  " + text[start:]
+
+
+@pytest.mark.parametrize("link", ["[گزارش][source note]", "[source note][]", "[source note]"])
+@pytest.mark.parametrize("definition,before_text,rejected", [
+    ('[SOURCE  note]: ./other.md "عنوان"', True, True),
+    ('[SOURCE  note]: ./old.md "عنوان تازه"', True, True),
+    ('[SOURCE\u00a0note]: ./other.md "عنوان"', True, False),
+    ("[SOURCE  note]: <./old.md> 'عنوان'", True, False),
+    ('[SOURCE  note]: ./other.md "عنوان"', False, False),
+])
+def test_validation_checks_the_effective_reference_destination(link, definition, before_text, rejected):
+    text = f'یادداشت.\n\n{link}\n\n[source note]: ./old.md "عنوان"'
+    checked = mechanics.check(text)
+    at, after = (0, definition + "\n\n") if before_text else (len(text), "\n\n" + definition)
+    result, error = api.call("validate_patches", {
+        **checked["validation_context"], "original_text": text,
+        "patches": [{"patch_id": "definition", "start": at, "end": at, "before": "", "after": after}],
+    })
+    assert not error
+    data = result["data"]
+    if rejected:
+        start = text.index(link)
+        assert data["issues"] == [{"code": "markdown_reference_target", "start": start, "end": start + len(link)}]
+        assert data["revised_text"] is None
+    else:
+        assert data["valid"] and data["revised_text"] == text[:at] + after + text[at:]
 
 
 def test_markdown_footnote_keeps_the_identifier_and_edits_its_prose():
@@ -262,6 +323,30 @@ def test_markdown_footnote_keeps_the_identifier_and_edits_its_prose():
         **data["validation_context"], "original_text": text, "patches": data["auto_patch_set"],
     })
     assert result["data"]["revised_text"] == "[^يادداشت]: این یک توضیح است.\n\nبه آن نگاه کنید[^يادداشت]."
+
+
+@pytest.mark.parametrize("addition,rejected", [
+    ("[^Source]: توضیح دیگر.", True),
+    ("[^source]: توضیح دیگر.", True),
+    ("[^other]: توضیح دیگر.", False),
+    ("```markdown\n[^Source]: نمونهٔ کد.\n```", False),
+])
+@pytest.mark.parametrize("before_original", [False, True])
+def test_validation_rejects_new_duplicate_footnotes(addition, rejected, before_original):
+    text = "نکته‌ای در متن[^Source].\n\n[^Source]: يك توضیح."
+    checked = mechanics.check(text)
+    at, after = (0, addition + "\n\n") if before_original else (len(text), "\n\n" + addition)
+    result, error = api.call("validate_patches", {
+        **checked["validation_context"], "original_text": text,
+        "patches": [{"patch_id": "note", "start": at, "end": at, "before": "", "after": after}],
+    })
+    assert not error
+    data = result["data"]
+    if rejected:
+        assert data["issues"] == [{"code": "markdown_footnote_duplicate", "label": "source"}]
+        assert data["revised_text"] is None
+    else:
+        assert data["valid"] and data["revised_text"] == text[:at] + after + text[at:]
 
 
 def test_multiline_reference_definition_retains_its_target_and_title():
@@ -275,11 +360,98 @@ def test_multiline_reference_definition_retains_its_target_and_title():
     assert result["data"]["revised_text"] == text.replace("يك گزارش", "یک گزارش")
 
 
-def test_inline_destination_does_not_cross_a_blank_line():
-    text = "[يك گزارش](\n\nصفحه يك) و یک نکته."
+@pytest.mark.parametrize("target", ["\n\nصفحه يك", "صفحه يك", "صفحه\tيك", "صفحه\x7fيك"])
+def test_inline_destination_excludes_ascii_space_and_controls(target):
+    text = f"[يك گزارش]({target}) و یک نکته."
     data = mechanics.check(text)
-    assert not data["detected_protected_spans"]
+    assert not any(span["kind"] == "markdown_link" for span in data["detected_protected_spans"])
     assert any(p["start"] >= text.index("صفحه") for p in data["auto_patch_set"])
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("يك نام\t، توضیح", "یک نام\t، توضیح"),
+    ("۱۵\t٪", "۱۵\t٪"),
+    ("اين\t;ادامه", "این\t;ادامه"),
+    ("يك نام\t\r\nاين ستون\t\t\r\n", "یک نام\t\r\nاین ستون\t\t\r\n"),
+    ("يك\tاين", "یک\tاین"),
+])
+def test_tab_separated_cells_keep_delimiters_and_allow_prose_edits(text, expected):
+    checked = mechanics.check(text, profile_id="professional")
+    result, error = api.call("validate_patches", {
+        **checked["validation_context"], "original_text": text, "patches": checked["auto_patch_set"],
+    })
+    assert not error and result["data"]["revised_text"] == expected
+    at = text.index("\t")
+    blocked, _ = api.call("validate_patches", {
+        **checked["validation_context"], "original_text": text,
+        "patches": [{"patch_id": "tab", "start": at, "end": at + 1, "before": "\t", "after": ""}],
+    })
+    assert blocked["data"]["issues"][0]["code"] == "protected_span"
+    assert blocked["data"]["issues"][0]["span"]["kind"] == "tab_separator"
+
+
+@pytest.mark.parametrize("line_end", ["\n", "\r\n"])
+def test_markdown_table_protects_column_bars_and_alignment_but_edits_cells(line_end):
+    text = line_end.join(["نام | مقدار", ":--- | ---:", r"يك \| مورد | ۵", "", "يك توضیح."])
+    checked = mechanics.check(text)
+    context = {**checked["validation_context"], "original_text": text}
+    result, error = api.call("validate_patches", {**context, "patches": checked["auto_patch_set"]})
+    assert not error and result["data"]["revised_text"] == text.replace("يك", "یک")
+    for at, before, after, issue in [
+        (text.index(":---"), ":", "", "protected_span"),
+        (text.rindex("|"), "|", "", "protected_span"),
+        (text.index("مورد"), "", "|", "markdown_table_structure"),
+        (text.index("\\|"), "\\", "", "markdown_table_structure"),
+        (text.index("مورد"), "", line_end, "markdown_table_structure"),
+    ]:
+        result, _ = api.call("validate_patches", {**context, "patches": [
+            {"patch_id": "table", "start": at, "end": at + len(before), "before": before, "after": after},
+        ]})
+        assert result["data"]["issues"][0]["code"] == issue
+        assert result["data"]["revised_text"] is None
+
+
+def test_pipe_text_without_matching_alignment_row_is_editable():
+    text = "نام | مقدار | نتیجه\n| --- | --- |\nيك توضیح."
+    start = text.index("|")
+    checked = mechanics.check(text)
+    result, error = api.call("validate_patches", {
+        **checked["validation_context"], "original_text": text,
+        "patches": [{"patch_id": "pipe", "start": start, "end": start + 1, "before": "|", "after": "/"}],
+    })
+    assert not error and result["data"]["valid"]
+
+
+@pytest.mark.parametrize("marker", ["  ", "\\", "\\" * 3])
+@pytest.mark.parametrize("line_end", ["\n", "\r\n"])
+def test_validation_preserves_explicit_markdown_hard_breaks(marker, line_end):
+    text = f"يك سطر{marker}{line_end}اين سطر دوم است."
+    checked = mechanics.check(text)
+    context = {**checked["validation_context"], "original_text": text}
+    result, _ = api.call("validate_patches", {**context, "patches": checked["auto_patch_set"]})
+    assert result["data"]["revised_text"] == text.replace("يك", "یک").replace("اين", "این")
+    at = text.index(marker)
+    boundary = marker + line_end
+    blocked, _ = api.call("validate_patches", {**context, "patches": [
+        {"patch_id": "break", "start": at, "end": at + len(boundary), "before": boundary, "after": " "},
+    ]})
+    assert blocked["data"]["issues"][0]["span"]["kind"] == "markdown_hard_break"
+
+    after = at + len(boundary)
+    blocked, _ = api.call("validate_patches", {**context, "patches": [
+        {"patch_id": "paragraph", "start": after, "end": after, "before": "", "after": line_end},
+    ]})
+    assert blocked["data"]["issues"] == [{"code": "markdown_hard_break_structure", "start": at, "end": after}]
+
+
+@pytest.mark.parametrize("text", [
+    "سطر نخست\\\\\nسطر دوم.",
+    "سطر نخست  \n\nبند دوم.",
+    "# عنوان  \nسطر دوم.",
+    "عنوان  \n===\nشرح.",
+])
+def test_ordinary_block_boundaries_are_not_marked_as_hard_breaks(text):
+    assert not any(s["kind"] == "markdown_hard_break" for s in mechanics.detect_protected(text))
 
 
 @pytest.mark.parametrize("header", [
@@ -586,6 +758,31 @@ def test_local_links_preserve_generated_heading_anchors(heading, link):
         "patches": [{"patch_id": "anchor", "start": start, "end": start + 1, "before": "ي", "after": "ی"}],
     })
     assert blocked["data"]["issues"][0]["code"] == "protected_span"
+
+
+@pytest.mark.parametrize("heading,link,fragment", [
+    ("# بخش", "[ارجاع](#بخش)", "بخش"),
+    ("بخش\n====", "[ارجاع](#بخش)", "بخش"),
+    ("# بخش\n\nتوضیح نخست.\n\n# بخش", "[ارجاع][ref]\n\n[ref]: #بخش-1", "بخش-1"),
+])
+@pytest.mark.parametrize("before_original", [False, True])
+def test_duplicate_heading_cannot_redirect_an_existing_section_link(heading, link, fragment, before_original):
+    text = f"{heading}\n\nاین بخش اصلی است.\n\n{link}"
+    target = text.rindex("بخش", 0, len(heading))
+    at = 0 if before_original else text.index(link)
+    addition = "# بخش\n\nبخش تازه.\n\n"
+    checked = mechanics.check(text)
+    result, error = api.call("validate_patches", {
+        **checked["validation_context"], "original_text": text,
+        "patches": [{"patch_id": "heading", "start": at, "end": at, "before": "", "after": addition}],
+    })
+    assert not error
+    data = result["data"]
+    if before_original:
+        assert data["issues"] == [{"code": "markdown_heading_target", "fragment": fragment, "start": target}]
+        assert data["revised_text"] is None
+    else:
+        assert data["valid"] and data["revised_text"] == text[:at] + addition + text[at:]
 
 
 @pytest.mark.parametrize("heading,link", [
