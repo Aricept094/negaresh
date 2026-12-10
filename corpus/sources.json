@@ -200,5 +200,13 @@
     "locator_kind": "code point",
     "note": "Technical reference; the cited points were checked against the original by a human editor.",
     "human_checked": true
+  },
+  {
+    "id": "bipm-cgpm-2003-10",
+    "short": "کنفرانس عمومی وزن‌ها و اندازه‌ها، نشانهٔ اعشار",
+    "citation": "22nd General Conference on Weights and Measures, Resolution 10 (2003), Symbol for the decimal marker, https://www.bipm.org/en/committees/cg/cgpm/22-2003/resolution-10.",
+    "role": "technical_standard",
+    "locator_kind": "resolution",
+    "note": "The resolution permits a point or a comma as the decimal marker. The project rule applies this distinction when reviewing imported numeric text."
   }
 ]

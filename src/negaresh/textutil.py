@@ -33,6 +33,9 @@ _FOLD = str.maketrans(
 
 _SUFFIXES = ("هایی", "های", "ها", "ترین", "تر", "ان", "ی")
 _PREFIXES = ("نمی", "می", "بی")
+_RULE_ID = r"[a-z]{3}-[0-9]{3}"
+_ID_HYPHENS = str.maketrans("‐‑–", "---")
+_RULE_CITATION = re.compile(rf"(?<![\w-]){_RULE_ID}(?![\w-])")
 
 
 def revision_of(text: str) -> str:
@@ -48,8 +51,14 @@ def fold(text: str) -> str:
 
 
 def canonical_rule_id(text: str) -> str | None:
-    candidate = fold(text).strip().upper()
-    return candidate if re.fullmatch(r"[A-Z]{3}-[0-9]{3}", candidate) else None
+    candidate = fold(text).strip().translate(_ID_HYPHENS)
+    return candidate.upper() if re.fullmatch(_RULE_ID, candidate) else None
+
+
+def cited_rule_ids(text: str) -> list[str]:
+    """Find standalone identifiers in mention order, skipping repeated citations."""
+    matches = _RULE_CITATION.findall(fold(text).translate(_ID_HYPHENS))
+    return list(dict.fromkeys(match.upper() for match in matches))
 
 
 def search_tokens(text: str) -> list[str]:

@@ -239,3 +239,162 @@ def test_cli_search_accepts_context():
     results = json.loads(response.stdout)["data"]["results"]
     assert [r["id"] for r in results] == ["PUN-012"]
     assert results[0]["category"] == "punctuation" and results[0]["applies_to_profile"]
+
+
+@pytest.mark.parametrize("expected,query,rank", [
+    ("DSC-002", "در جملهٔ دوم نوشته‌ام «این باعث شد». خواننده نمی‌فهمد منظور کدام اتفاق است؛ چطور روشنش کنم؟", 1),
+    ("DSC-007", "کتاب برای دانش‌آموزی است که هنوز مشتق نخوانده؛ توضیح مشتق را در متن اصلی بیاورم یا در کادر جدا؟", 1),
+    ("DSC-011", "در معرفی انتقادی نوشته‌ام کتاب ضعیف است؛ آیا باید بگویم کدام بخش و چرا؟", 3),
+    ("INT-007", "ترجمه روان است اما بعضی جمله‌های انگلیسی در فارسی نیامده‌اند؛ موقع ویرایش چه کنم؟", 1),
+    ("GRM-040", "«مریم علی را خسته دید»؛ خواننده از کجا بفهمد خسته مریم بوده یا علی؟", 1),
+    ("GRM-046", "از «عکس سارا و رضا» معلوم است یک عکس گرفته‌اند یا از هرکدام عکسی جدا داریم؟", 1),
+    ("TRM-010", "اگر کلمات سخنران مهم نیست و فقط مقصود حرفش را می‌خواهم، باید جمله را داخل علامت نقل بگذارم؟", 1),
+    ("DSC-002", "سطر بعد می‌گوید این سبب تأخیر شد، ولی پیش از آن دو اتفاق آمده است. از کجا روشن کنم منظور از این چیست؟", 1),
+    ("DSC-007", "مخاطب پایهٔ هشتم هنوز لگاریتم نخوانده است؛ فرمول را در متن اصلی نگه دارم یا در کادر تکمیلی بگذارم؟", 1),
+    ("DSC-011", "در نقد کتاب فقط نوشته‌ام استدلال ناموفق است. داوری را چطور با نمونه‌ای از فصل سوم توضیح بدهم؟", 1),
+    ("INT-007", "چند جمله در ترجمه جا افتاده ولی بازخوانی فارسی آن را نشان نمی‌دهد؛ باید اصل انگلیسی را مقابله کنم؟", 1),
+    ("GRM-040", "«حسن لیلا را مغموم دید»؛ معلوم نیست حالت فاعل را گفته‌ام یا مفعول را.", 1),
+    ("GRM-046", "«گزارش بخش پژوهش و آموزش» یعنی یک گزارش مشترک یا از هر بخش یک گزارش جدا؟", 1),
+    ("TRM-010", "به جای آوردن جمله‌های گوینده، می‌خواهم فقط خلاصهٔ حرفش را بگویم و نام او را هم نگه دارم.", 1),
+    ("GRM-051", "می‌گویند بدون ضامن قرارداد نمی‌بندند. داشتن ضامن برای بستن قرارداد کافی است یا فقط لازم است؟", 1),
+])
+def test_everyday_editing_questions_retrieve_the_rule(expected, query, rank):
+    env, error = api.call("search_rules", {
+        "query": query, "context": {"profile_id": "professional"}, "limit": 3,
+    })
+    assert not error
+    assert expected in [r["id"] for r in env["data"]["results"][:rank]]
+
+
+@pytest.mark.parametrize("target,question", [
+    ("DSC-009", "نویسنده می‌گوید شرکت مثل خانواده است، پس کارمند نباید استعفا دهد. ایراد این دلیل چیست؟"),
+    ("DSC-009", "ساختمان مثل کشتی است، بنابراین باید همه از مدیر اطاعت کنند. ایراد این استدلال کجاست؟"),
+    ("GRM-051", "بدون رسید پول پس نمی‌دهند. آیا رسید را نشان بدهم حتماً پولم را پس می‌دهند؟"),
+    ("GRM-051", "بدون گذرنامه مسافر را نمی‌پذیرند. آیا اگر گذرنامه داشته باشم قطعاً سوار می‌شوم؟"),
+    ("GRM-051", "بدون مهر درخواست ثبت نمی‌شود؛ اگر مهر بزنم حتماً ثبت می‌شود؟"),
+])
+def test_implicit_reasoning_questions_retrieve_the_rule(target, question):
+    env, error = api.call("search_rules", {"query": question, "limit": 1})
+    assert not error
+    first = env["data"]["results"][0]
+    assert (first["id"], first["match_rationale"]) == (target, "normalized")
+
+
+@pytest.mark.parametrize("rule_id,question", [
+    ("DSC-009", "خط اول را مثل خط دوم بنویسم یا طول دو جمله فرق داشته باشد؟"),
+    ("DSC-009", "نویسنده می‌گوید راه بسته است، پس دیر می‌رسیم. ایراد این دلیل چیست؟"),
+    ("DSC-009", "دفتر مثل دیروز خلوت است. راه بسته است، پس دیر می‌رسیم. ایراد این دلیل چیست؟"),
+    ("GRM-051", "بدون نشانی منبع ارجاع کامل نمی‌شود. آیا نشانی کتاب را پیش از نام نویسنده بیاورم؟"),
+    ("GRM-051", "بدون رسید پول پس نمی‌دهند. آیا حتماً فردا باید به باجه بروم؟"),
+    ("GRM-051", "بدون کارت اجازهٔ ورود نمی‌دهند. آیا کارت را حتماً باید به مسئول در نشان بدهم؟"),
+])
+def test_reasoning_queries_require_both_parts_of_the_cue(rule_id, question):
+    env, error = api.call("search_rules", {"query": question, "limit": 5})
+    assert not error
+    assert not any(
+        r["id"] == rule_id and r["match_rationale"] == "normalized"
+        for r in env["data"]["results"]
+    )
+
+
+@pytest.mark.parametrize("target,question", [
+    ("INT-011", "چند ارجاع برای اعتبار ظاهری مقاله آورده‌اند. حذفشان کنم؟"),
+    ("INT-003", "برای این نقل از منبع اصلی استفاده نکردم؛ چطور بگویم با واسطه بوده؟"),
+    ("INT-012", "بعد از انتشار دیدیم واحد جدول اشتباه است. اصلاحیهٔ چاپ اول را چگونه بنویسیم؟"),
+    ("INT-006", "برای تحویل نسخهٔ نهایی، کدام اصلاح‌ها را باید به سفارش‌دهنده توضیح بدهم؟"),
+])
+def test_citation_and_publication_rules_are_distinct_from_adjacent_tasks(target, question):
+    env, error = api.call("search_rules", {
+        "query": question, "context": {"profile_id": "professional"}, "limit": 1,
+    })
+    assert not error
+    assert env["data"]["results"][0]["id"] == target
+
+
+@pytest.mark.parametrize("target,question", [
+    ("INT-013", "ترجمه با ویراست دوم انجام شده و من ویراست سوم را دارم. کدام چاپ متن اصلی را برای مقابله بخواهم؟"),
+    ("INT-007", "ترجمه روان است، ولی احتمال می‌دهم یک بند از اصل جا افتاده باشد."),
+    ("INT-014", "در متن به پیوست اشاره شده اما آن را همراه فایل نفرستاده‌اند. پیش از تحویل چه چیزی باید بپرسم؟"),
+    ("TRM-008", "عنوان جدول و واحد سرستون را کجا بنویسم؟"),
+])
+def test_intake_rules_stay_distinct_from_translation_review_and_table_format(target, question):
+    env, error = api.call("search_rules", {
+        "query": question, "context": {"profile_id": "professional"}, "limit": 1,
+    })
+    assert not error
+    assert env["data"]["results"][0]["id"] == target
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("قاعدهٔ GRM-044 دربارهٔ «تا» چه می‌گوید؟", ["GRM-044"]),
+    ("شرح «ort‑۰۰۳» را بدهید.", ["ORT-003"]),
+    ("تفاوت INT-002 با GRM-۰۱۴ و دوباره int-002 چیست؟", ["INT-002", "GRM-014"]),
+    ("این مورد را با GRM-۹۹۹ بررسی کن.", []),
+])
+def test_rule_ids_in_questions_take_precedence_over_context(query, expected):
+    import json
+    from negaresh.server import _chatgpt_call
+
+    env, error = api.call("search_rules", {"query": query, "context_text": "نامه   رسید."})
+    assert not error
+    assert [(r["id"], r["match_rationale"]) for r in env["data"]["results"]] == [
+        (rid, "rule_id") for rid in expected
+    ]
+    reply = _chatgpt_call("search", {"query": query})
+    assert [r["id"] for r in json.loads(reply.content[0].text)["results"]] == expected
+
+
+def test_embedded_ids_respect_category_and_limit_and_accept_typographic_hyphens():
+    env, _ = api.call("search_rules", {
+        "query": "تفاوت PUN-012 با GRM‐۰۲۸ و GRM–۰۲۹ چیست؟",
+        "category": "grammar", "limit": 1,
+    })
+    assert [r["id"] for r in env["data"]["results"]] == ["GRM-028"]
+    rule, error = api.call("get_rule", {"rule_id": "grm‐۰۲۸"})
+    assert not error and rule["data"]["rule"]["id"] == "GRM-028"
+
+
+def test_product_code_components_do_not_become_rule_citations():
+    env, error = api.call("search_rules", {
+        "query": "کد دستگاه pre-GRM-044-A و فاصلهٔ اضافه",
+    })
+    assert not error and env["data"]["results"]
+    assert all(r["match_rationale"] != "rule_id" for r in env["data"]["results"])
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("«،»", "PUN-002"),
+    ('";"', "PUN-005"),
+    ("«»", "PUN-007"),
+    ("(؟)", "PUN-008"),
+    ("...", "PUN-014"),
+    ("\u200c", "ORT-001"),
+    ("«\u200d»", "PUN-012"),
+    ("\u200e", "PUN-012"),
+    ("\u00a0", "PUN-012"),
+    ("\u202f", "PUN-012"),
+])
+def test_literal_symbol_lookup_on_both_search_interfaces(query, expected):
+    import json
+    from negaresh.server import _chatgpt_call
+
+    env, error = api.call("search_rules", {"query": query, "limit": 1})
+    assert not error
+    first = env["data"]["results"][0]
+    assert (first["id"], first["match_rationale"]) == (expected, "alias")
+
+    reply = _chatgpt_call("search", {"query": query})
+    assert not reply.is_error
+    assert json.loads(reply.content[0].text)["results"][0]["id"] == expected
+
+
+@pytest.mark.parametrize("target,question", [
+    ("TRM-012", "سطح عنوان‌های فصل و زیرعنوان را چگونه مشخص کنم تا با تغییر قلم به هم نریزند؟"),
+    ("TRM-013", "در نمایشگر فایل شمارهٔ ۴۰ را می‌بینم ولی روی خود صفحه ۳۲ چاپ شده است، در ارجاع درونی کدام شماره را بیاورم؟"),
+    ("TRM-009", "مدخل نمایه برای دو نام از یک نفر را چگونه مرتب کنم؟"),
+    ("TRM-003", "نام نویسنده در جمله آمده است؛ آیا در ارجاع درون‌متنی نام را تکرار کنم؟"),
+])
+def test_production_rules_distinguish_heading_structure_and_page_verification(target, question):
+    env, error = api.call("search_rules", {"query": question, "context": {"profile_id": "professional"}, "limit": 1})
+    assert not error
+    assert env["data"]["results"][0]["id"] == target

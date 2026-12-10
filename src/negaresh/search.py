@@ -10,15 +10,38 @@ from math import log1p
 from typing import Any
 
 from .corpus import Corpus, load
-from .textutil import canonical_rule_id, fold, search_tokens, stem_variants
+from .textutil import canonical_rule_id, cited_rule_ids, fold, search_tokens, stem_variants
 
 _FIELD_WEIGHTS = (("aliases", 5.0), ("title_fa", 4.0), ("title_en", 3.0), ("guidance", 1.5), ("examples_text", 1.0))
 _STOP = {"و", "در", "به", "از", "که", "را", "با", "این", "ان", "است", "برای", "یا", "تا", "the", "a", "of", "in", "to", "and", "or", "is"}
+_SYMBOL_QUOTES = {"«": "»", "“": "”", '"': '"', "`": "`"}
 
 # A number changes freely in expressions such as «دو تا کتاب». Keep ranges
 # like «دو تا پنج» separate so they do not earn a counter-expression match.
 _CARDINAL = r"(?:[0-9]+|یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|یازده|دوازده|سیزده|چهارده|پانزده|شانزده|هفده|هجده|نوزده|بیست|سی|چهل|پنجاه|شصت|هفتاد|هشتاد|نود|صد|هزار)"
 _COUNT_EXPRESSION = re.compile(rf"(?<!\w){_CARDINAL}[ \u200c]*تا(?!\w)(?![ \u200c]+{_CARDINAL}(?!\w))")
+
+# Some questions illustrate a relation without naming it. Require both the
+# construction and a question about the inference before boosting its rule.
+_PREREQUISITE_QUESTION = re.compile(
+    r"""(?x)
+    (?<!\w)بدون[ \u200c]+(?P<requirement>[^\W\d_]+)
+    [^.!?؟؛;\r\n]{0,80}(?<!\w)(?:نمی[ \u200c]*\w+|ممنوع[ ]است)(?!\w)
+    [^.!?؟؛;\r\n]{0,25}[.؛،]\s*
+    [^.!?؟؛;\r\n]{0,45}(?<!\w)(?P=requirement)(?!\w)
+    [^.!?؟؛;\r\n]{0,65}(?<!\w)(?:حتما|قطعا)(?!\w)(?!\s+باید)
+    [^.!?؟؛;\r\n]{0,55}[؟?]
+    """
+)
+_ANALOGY_QUESTION = re.compile(
+    r"""(?x)
+    (?<!\w)(?:مثل|مانند|شبیه)[ \u200c]+[^.!?؟؛;،\r\n]{1,55}
+    (?:،\s*|\s+)(?:پس|بنابراین)\s+[^.!?؟؛;\r\n]{1,80}[.؛]\s*
+    [^.!?؟؛;\r\n]{0,45}(?<!\w)(?:ایراد|اعتبار|درستی)
+    [^.!?؟؛;\r\n]{0,22}(?<!\w)(?:دلیل|استدلال|نتیجه)(?!\w)
+    [^.!?؟؛;\r\n]{0,45}[؟?]
+    """
+)
 
 # These terms describe registers in the authored exception text. They affect
 # discovery only. The rule's explicit profiles still decide applicability.
@@ -120,8 +143,21 @@ def search(
     corpus: Corpus | None = None,
     context_text: str | None = None,
 ) -> list[dict[str, Any]]:
+    corpus = corpus or load()
+    exact_id = canonical_rule_id(query)
+    citations = cited_rule_ids(query) if exact_id is None else [exact_id]
+    if citations and exact_id is None:
+        prefixes = {rid[:3] for rid in corpus.rules.keys() | corpus.tombstones.keys()}
+        citations = [rid for rid in citations if rid[:3] in prefixes]
+    if citations:
+        return [
+            {"rule": rule, "match_rationale": "rule_id", "applies_to_profile": _applies(rule, profile_id)}
+            for rid in citations
+            if (rule := corpus.rule(rid)) is not None and (not category or rule["category"] == category)
+        ][:limit]
+
     options = {"category": category, "profile_id": profile_id, "corpus": corpus}
-    if not context_text or canonical_rule_id(query) is not None or query.strip() == context_text.strip():
+    if not context_text or query.strip() == context_text.strip():
         return _rank_rules(query, limit=limit, **options)
     depth = max(8, limit * 2)
     query_hits = _rank_rules(query, limit=depth, **options)
@@ -169,11 +205,18 @@ def _rank_rules(
             return []
         return [{"rule": rule, "match_rationale": "rule_id", "applies_to_profile": _applies(rule, profile_id)}]
     index = _index() if corpus is load() else _build_index(corpus)
-    written = query.strip()
+    written = query.strip() or query.strip(" \t\r\n")
     literal = written.casefold()
+    quoted_symbol = written[1:-1] if len(written) > 2 and _SYMBOL_QUOTES.get(written[0]) == written[-1] else ""
+    if any(ch.isalnum() for ch in quoted_symbol):
+        quoted_symbol = ""
     q_fold = fold(query).strip()
     query_phrase = _phrase_key(q_fold)
     has_counter = bool(_COUNT_EXPRESSION.search(q_fold))
+    reasoning_matches = {
+        rid for rid, pattern in (("GRM-051", _PREREQUISITE_QUESTION), ("DSC-009", _ANALOGY_QUESTION))
+        if pattern.search(q_fold)
+    }
     q_tokens = [stem_variants(t) for t in dict.fromkeys(search_tokens(query)) if t not in _STOP]
     if not literal:
         return []
@@ -187,7 +230,7 @@ def _rank_rules(
         exact = 0
         if literal in entry["literal_titles"]:
             exact, score, rationale = 4, 20.0, "title"
-        elif literal in entry["literal_aliases"]:
+        elif literal in entry["literal_aliases"] or quoted_symbol in entry["literal_aliases"]:
             exact, score, rationale = 3, 20.0, "alias"
         elif written in entry["examples"]:
             exact, score, rationale = 2, 20.0, "example"
@@ -206,6 +249,9 @@ def _rank_rules(
             rationale = "normalized"
         if has_counter and entry["has_counter_alias"] and not exact:
             score += 12.0
+            rationale = "normalized"
+        if rid in reasoning_matches and not exact:
+            score += 14.0
             rationale = "normalized"
         for variants in q_tokens:
             score += max(entry["term_scores"].get(term, 0.0) for term in variants)

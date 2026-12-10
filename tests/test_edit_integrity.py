@@ -396,3 +396,207 @@ def test_closing_quote_after_digit_still_closes_real_quotation(quotation):
     data = mechanics.check(text)
     assert [p["start"] for p in data["auto_patch_set"]] == [text.rindex("ي"), text.rindex("ك")]
     assert len([f for f in data["findings"] if f["check"] == "M09"]) == 2
+
+
+@pytest.mark.parametrize("fence,separator", [
+    ("- ```txt\n  متن يك\n\n  دو يك\n  ```", "\n\n"),
+    ("1. نمونه:\n   - ```txt\n     متن يك\n     ```", "\n"),
+    ("12. ~~~~txt\r\n    متن يك\r\n    ~~~\r\n    دو يك\r\n      ~~~~~", "\r\n"),
+    ("+\t```txt\n\tمتن يك\n\t```", "\n"),
+    ("* ```txt\n  متن يك", "\n\n"),
+])
+def test_fence_opened_on_a_list_marker_preserves_code_and_following_prose(fence, separator):
+    text = fence + separator + "اين يك بند."
+    checked, error = api.call("check_mechanics", {"text": text})
+    assert not error
+    data = checked["data"]
+    result, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text, "patches": data["auto_patch_set"],
+    })
+    assert result["data"]["revised_text"] == fence + separator + "این یک بند."
+    start = text.index("ي")
+    blocked, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text,
+        "patches": [{"patch_id": "code", "start": start, "end": start + 1, "before": "ي", "after": "ی"}],
+    })
+    assert blocked["data"]["issues"][0]["code"] == "protected_span"
+
+
+def test_list_item_with_inline_backticks_leaves_continuation_editable():
+    text = "- ```يك``` اين يك بند.\n  اين يك ادامه."
+    data = mechanics.check(text)
+    result, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text, "patches": data["auto_patch_set"],
+    })
+    assert result["data"]["revised_text"] == "- ```يك``` این یک بند.\n  این یک ادامه."
+
+
+@pytest.mark.parametrize("opener", ["«", '"', "“"])
+def test_unmatched_quote_inside_protected_identifier_leaves_following_prose_editable(opener):
+    identifier = opener + "يك"
+    text = f"شناسه {identifier} و سپس يك گزارش منتشر شد."
+    protected = [{"locator": {"text": identifier}, "kind": "name"}]
+    checked, error = api.call("check_mechanics", {"text": text, "protected_spans": protected})
+    assert not error
+    data = checked["data"]
+    result, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text, "patches": data["auto_patch_set"],
+    })
+    assert result["data"]["revised_text"] == f"شناسه {identifier} و سپس یک گزارش منتشر شد."
+
+
+def test_paired_quotation_is_still_recognized_with_a_protected_opening_mark():
+    text = "او گفت «يك متن». سپس يك گزارش منتشر شد."
+    mark = text.index("«")
+    data = mechanics.check(text, protected_spans=[{"start": mark, "end": mark + 1, "kind": "user"}])
+    assert [f["action"] for f in data["findings"] if f["check"] == "M01"] == [
+        "flag", "flag", "patch", "patch",
+    ]
+
+
+def test_real_quotation_after_unmatched_protected_mark_keeps_its_advisory_boundary():
+    text = "شناسه «باز. او گفت “طرح مورد استفاده قرار گرفت”. طرح مورد استفاده قرار گرفت."
+    identifier = text.index("«")
+    protected = [{"start": identifier, "end": identifier + len("«باز"), "kind": "name"}]
+    result = mechanics.document_advisory_findings(text, "professional", protected)
+    assert [(f["start"], f["check"]) for f in result] == [(text.rindex("مورد استفاده"), "M15")]
+
+
+@pytest.mark.parametrize("block", [
+    "    ```txt\n    يك کد.\n    ```",
+    "        يك کد.",
+])
+def test_multiline_footnote_edits_continuation_and_preserves_nested_code(block):
+    prefix = "بند نخست[^يادداشت].\n\n[^يادداشت]: اين يك یادداشت است.\n\n"
+    suffix = "\n\n    اين يك ادامه است.\n\nاين يك بند."
+    text = prefix + block + suffix
+    data = mechanics.check(text)
+    result, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text, "patches": data["auto_patch_set"],
+    })
+    assert result["data"]["revised_text"] == (
+        prefix.replace("اين يك", "این یک") + block + suffix.replace("اين يك", "این یک")
+    )
+    start = text.index("يك کد.")
+    blocked, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text,
+        "patches": [{"patch_id": "code", "start": start, "end": start + 1, "before": "ي", "after": "ی"}],
+    })
+    assert blocked["data"]["issues"][0]["code"] == "protected_span"
+
+
+def test_unclosed_footnote_fence_ends_before_dedented_prose():
+    prefix = "بند نخست[^يادداشت].\n\n[^يادداشت]: توضیح.\n\n    ```txt\n    يك کد.\n"
+    text = prefix + "اين يك بند دیگر."
+    data = mechanics.check(text)
+    result, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text, "patches": data["auto_patch_set"],
+    })
+    assert result["data"]["revised_text"] == prefix + "این یک بند دیگر."
+
+
+@pytest.mark.parametrize("formula", [
+    r"$\text{يك}:۵%۲$",
+    r"$\text{يك \$۵} = ۲$",
+    "$$\r\n\\text{يك}=۱۲.۵\r\n$$",
+])
+def test_markdown_math_is_protected_but_prose_remains_editable(formula):
+    text = "اين يك فرمول است: " + formula + " و يك توضیح."
+    data = mechanics.check(text, profile_id="professional")
+    revised, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text, "patches": data["auto_patch_set"],
+    })
+    assert revised["data"]["revised_text"] == "این یک فرمول است: " + formula + " و یک توضیح."
+    assert not [f for f in data["findings"] if f["check"] == "M03"]
+    start = text.index("يك", text.index("$"))
+    blocked, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text,
+        "patches": [{"patch_id": "math", "start": start, "end": start + 1, "before": "ي", "after": "ی"}],
+    })
+    assert blocked["data"]["issues"][0]["code"] == "protected_span"
+
+
+@pytest.mark.parametrize("text", [
+    "مبلغ $۵ و $۲۰ برای اين يك آزمایش است.",
+    r"اين \$يك علامت\$ در متن است.",
+    "$$\n\nاين يك بند.\n\n$$",
+])
+def test_currency_or_incomplete_dollar_markup_leaves_prose_editable(text):
+    data = mechanics.check(text)
+    assert not data["detected_protected_spans"]
+    assert data["auto_patch_set"]
+
+
+@pytest.mark.parametrize("literal", [
+    '{#بخش:يادداشت .گروه data-name="يك عنوان"}',
+    '{.گروه #بخش:يادداشت}',
+    "[بنگرید @مرجع_يك; @پژوهش_كتاب، ص ۲]",
+    "@مرجع_يك",
+    "@{مرجع_يك.}",
+])
+def test_pandoc_anchors_and_citations_keep_their_exact_spelling(literal):
+    text = f"## يك عنوان {literal}\n\nاين يك متن است."
+    data = mechanics.check(text, profile_id="professional")
+    revised, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text, "patches": data["auto_patch_set"],
+    })
+    assert revised["data"]["revised_text"] == f"## یک عنوان {literal}\n\nاین یک متن است."
+    start = text.index("ي", text.index(literal))
+    blocked, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text,
+        "patches": [{"patch_id": "id", "start": start, "end": start + 1, "before": "ي", "after": "ی"}],
+    })
+    assert blocked["data"]["issues"][0]["code"] == "protected_span"
+
+
+@pytest.mark.parametrize("source,expected", [
+    (r"اين \@يك واژه است. اين \{#يادداشت} متن است.", r"این \@یک واژه است. این \{#یادداشت} متن است."),
+    ("[يك نوشته دربارهٔ `@مرجع_يك`].", "[یک نوشته دربارهٔ `@مرجع_يك`]."),
+    ("[يك بخش و @مرجع_يك](#بخش:يادداشت).", "[یک بخش و @مرجع_يك](#بخش:يادداشت)."),
+])
+def test_escaped_syntax_and_link_text_stay_editable(source, expected):
+    data = mechanics.check(source)
+    result, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": source, "patches": data["auto_patch_set"],
+    })
+    assert result["data"]["revised_text"] == expected
+
+
+@pytest.mark.parametrize("heading,link", [
+    ("# يك عنوان", "[برو](#يك-عنوان)"),
+    ("## [يك عنوان](https://example.org/docs)", "[برو](#يك-عنوان)"),
+    ("## [يك عنوان][manual]\n\n[manual]: https://example.org/docs", "[برو](#يك-عنوان)"),
+    ("## __يك عنوان__", "[برو](#يك-عنوان)"),
+    ("## يك &amp; فارسی", "[برو](#يك--فارسی)"),
+    ("## *يك* _متن_ ##", "[برو](<#%D9%8A%D9%83-%D9%85%D8%AA%D9%86>)"),
+    ("عنوان يك\r\n---------", "[برو][ref]\r\n\r\n[ref]: #عنوان-يك"),
+    ("# يك عنوان\n\n# يك عنوان", "[برو](#يك-عنوان-1)"),
+    ("# يك عنوان\n\n# یک عنوان", "[برو](#یک-عنوان)"),
+])
+def test_local_links_preserve_generated_heading_anchors(heading, link):
+    text = heading + "\n\nاين يك توضیح است.\n\n" + link
+    data = mechanics.check(text)
+    result, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text, "patches": data["auto_patch_set"],
+    })
+    assert result["data"]["revised_text"] == heading + "\n\nاین یک توضیح است.\n\n" + link
+    start = text.index("ي")
+    blocked, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text,
+        "patches": [{"patch_id": "anchor", "start": start, "end": start + 1, "before": "ي", "after": "ی"}],
+    })
+    assert blocked["data"]["issues"][0]["code"] == "protected_span"
+
+
+@pytest.mark.parametrize("heading,link", [
+    ("# يك عنوان", "[برو](other.md#يك-عنوان)"),
+    ("# يك عنوان", "[برو](#یک-عنوان)"),
+    ("# يك عنوان {#نمونه}", "[برو](#نمونه)"),
+])
+def test_heading_edits_remain_available_without_a_matching_generated_anchor(heading, link):
+    text = heading + "\n\n" + link
+    data = mechanics.check(text)
+    result, _ = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text, "patches": data["auto_patch_set"],
+    })
+    assert result["data"]["revised_text"] == heading.replace("يك", "یک") + "\n\n" + link

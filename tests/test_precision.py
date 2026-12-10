@@ -207,6 +207,10 @@ M16_FIRES = [
     ("فروش به طور قابل توجهی افزایش یافت.", "USG-024"),
     ("سن نقش مهمی در این زمینه ایفا می‌کند.", "USG-023"),
     ("این ابزار کمک می‌کند تا وقت کمتری صرف شود.", "USG-023"),
+    ("این اعتبار کمک می‌کند تا ۵ دانش‌آموز ثبت‌نام کنند.", "USG-023"),
+    ("این ابزار کمک می‌کند تا صبحانه را زودتر آماده کنید.", "USG-023"),
+    ("سعی می‌کند تا متن را بهتر کند.", "USG-023"),
+    ("من کمک می‌کنم تا این کار را انجام دهید.", "USG-023"),
     ("همچنین داده‌ها گردآوری شد. علاوه بر این، پرسش‌نامه پر شد.", "GRM-029"),
     ("نکتهٔ مهم این است که بودجه کم است.", "STY-020"),
     ("قیمت‌ها در حالِ افزایش است.", "GRM-016"),
@@ -234,6 +238,11 @@ M16_SILENT = [
     "او را به عنوان سفیر به پاریس فرستادند.",
     "نقش اول را بازیگری جوان بازی کرد.",
     "پدرم به من کمک کرد تا صبح درس خواندم.",
+    "شرکت قصد دارد تا پایان سال صبر کند.",
+    "او تصمیم دارد تا وقتی پاسخ نیامده صبر کند.",
+    "بانک کمک می‌کند تا ۲۰ خرداد هزینه‌ها پوشش داده شود.",
+    "صندوق کمک کرد تا بیست و سه روز دیگر پروژه ادامه یابد.",
+    "شرکت قصد دارد تا ۱۴۰۵/۰۵/۲۱ صبر کند.",
     "سن به عنوان یک عامل خطر در مدل در نظر گرفته شد.",
     "این گزارش در حال حاضر در دست بررسی است.",
 ]
@@ -328,6 +337,14 @@ def test_heh_hamza_forms_count_as_one_style():
     ("۲.۵٬۰۰۰", None),
     ("۳٫۴,۵۶۷", None),
     ("۱.۲۳۴", None),
+    ("۱,۲۳۴", None),
+    ("۱،۲۳۴", None),
+    ("۰,۱۲۳", None),
+    ("۰٬۱۲۳", None),
+    ("۰.۱۲۳", "۰٫۱۲۳"),
+    ("۱۲۳۴.۵۶۷", "۱۲۳۴٫۵۶۷"),
+    ("۱.۲۳۴٫۵۶", "۱٬۲۳۴٫۵۶"),
+    ("۱,۲۳۴,۵۶۷", "۱٬۲۳۴٬۵۶۷"),
     ("۱۲,۵", None),
     ("۰۰۷.۲۵", None),
 ])
@@ -528,3 +545,62 @@ def test_style_advisories_exclude_quoted_phrasing_and_repetition():
     assert [(f["check"], f["start"], f["text"]) for f in findings] == [
         ("M15", text.rindex("مورد استفاده"), "مورد استفاده قرار گرفت"),
     ]
+
+
+@pytest.mark.parametrize("literal", ["«نقل‌قول»", "`قطعه‌کد`"])
+def test_structure_wildcard_preserves_a_match_after_protected_text(literal):
+    text = f"نقش {literal} نقش مهمی ایفا کرد."
+    findings = [f for f in _check(text, "professional")["findings"] if f["check"] == "M16"]
+    assert [(f["start"], f["text"], f["rule_ids"]) for f in findings] == [
+        (text.rindex("نقش"), "نقش مهمی ایفا", ["USG-023"]),
+    ]
+    crossing = f"نقش {literal} مهمی ایفا کرد."
+    assert not [f for f in _check(crossing, "professional")["findings"] if f["check"] == "M16"]
+
+
+@pytest.mark.parametrize("line_end", ["\n", "\r\n"])
+@pytest.mark.parametrize("spaces", ["  ", "   ", "    "])
+def test_trailing_spaces_that_encode_a_markdown_line_break_survive(line_end, spaces):
+    text = "متن آغاز." + spaces + line_end + "اين يك متن. "
+    data = _check(text)
+    result, error = api.call("validate_patches", {
+        **data["validation_context"], "original_text": text, "patches": data["auto_patch_set"],
+    })
+    assert not error
+    assert result["data"]["revised_text"] == "متن آغاز." + spaces + line_end + "این یک متن."
+
+
+@pytest.mark.parametrize("text", [
+    "باقی‌ماندهٔ ۵%۲ برابر ۱ است.",
+    "باقی‌ماندهٔ ۵ % -۲ برابر ۱ است.",
+    "نتیجهٔ ۶ % (۳ + ۲) برابر ۱ است.",
+    "مقدار ۵ -۶ است.",
+    "مقدار ۱۰^-۳ است.",
+])
+def test_numeric_typography_does_not_reinterpret_arithmetic_operators(text):
+    assert not [f for f in _check(text)["findings"] if f["check"] == "M03"]
+
+
+def test_standalone_minus_and_percent_still_receive_advice():
+    found = [f for f in _check("مقدار -۶ و افزایش ۵ % ثبت شد.")["findings"] if f["check"] == "M03"]
+    assert [(f["text"], f["candidate_patch"]["after"]) for f in found] == [
+        ("-", "\u200e−"), (" %", "٪"),
+    ]
+
+
+@pytest.mark.parametrize("text", [
+    "او نوشت «12 نامه رسید». خود ما ۱۸ نامه شمردیم.",
+    "او نوشت «۱۲ نامه رسید». خود ما 18 نامه شمردیم.",
+    "در متن ۱۲ نامه و در کد `18` ثبت شد.",
+])
+def test_document_digit_consistency_excludes_quoted_and_literal_numerals(text):
+    assert not [f for f in _check(text)["findings"] if f["check"] == "M03"]
+
+
+@pytest.mark.parametrize("text", [
+    "او گفت «خانه‌ی نخست روشن بود» و سپس به خانهٔ دوم رفت.",
+    "او گفت «خانهٔ نخست روشن بود» و سپس به خانه‌ی دوم رفت.",
+    "نشانهٔ درست را در متن بنویسید ولی کد `خانه‌ی` دست‌نخورده بماند.",
+])
+def test_ezafe_style_consistency_excludes_quotations_and_code(text):
+    assert not [f for f in _check(text)["findings"] if f["check"] == "M12"]

@@ -1,4 +1,4 @@
 """negaresh: original Persian writing guidance and local checks."""
 
-__version__ = "0.4.7"
+__version__ = "0.4.8"
 SCHEMA_VERSION = "1.0"

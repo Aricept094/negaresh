@@ -94,7 +94,7 @@ class SearchRulesInput(_Strict):
 
 
 class GetRuleInput(_Strict):
-    rule_id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9۰-۹٠-٩._-]+$")
+    rule_id: str = Field(min_length=1, max_length=80, pattern=r"^[A-Za-z0-9۰-۹٠-٩._‐‑–-]+$")
 
 
 class GetProfileInput(_Strict):
@@ -190,6 +190,7 @@ def get_profile(args: GetProfileInput) -> dict[str, Any]:
 
 def check_mechanics(
     args: CheckMechanicsInput, *, advisory_findings: list[dict[str, Any]] | None = None,
+    detected_spans: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     spans, issues = patches.resolve_spans(args.text, [s.model_dump() for s in args.protected_spans])
     if issues:
@@ -198,7 +199,7 @@ def check_mechanics(
                                "retryable": True, "suggested_action": "Fix the span locator or give exact offsets."})
     profile = args.context.profile_id if args.context else None
     data = mechanics.check(args.text, profile_id=profile, protected_spans=spans,
-                           advisory_findings=advisory_findings)
+                           advisory_findings=advisory_findings, detected_spans=detected_spans)
     patches.hold(data["text_revision"], args.text, spans)
     return envelope("ok", data, truncated=data["findings_omitted"] > 0 or data["auto_patch_set_omitted"] > 0)
 

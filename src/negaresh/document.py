@@ -31,12 +31,23 @@ def _edge_spans(text: str, start: int, end: int) -> list[dict[str, Any]]:
     return [{"start": a, "end": b, "kind": "chunk_edge"} for a, b in sorted(set(spans))]
 
 
-def document_chunks(text: str, limit: int, protected_spans: list[dict[str, Any]] | None = None) -> Iterator[tuple[int, str, list[dict[str, Any]]]]:
+def project_detected_spans(spans: list[dict[str, Any]], start: int, end: int) -> list[dict[str, Any]]:
+    """Translate sorted, disjoint document detections into the slice's offsets."""
+    first = bisect_right(spans, start, key=lambda span: span["end"])
+    last = bisect_left(spans, end, key=lambda span: span["start"])
+    return [{**span, "start": max(start, span["start"]) - start, "end": min(end, span["end"]) - start}
+            for span in spans[first:last]]
+
+
+def document_chunks(
+    text: str, limit: int, protected_spans: list[dict[str, Any]] | None = None,
+    *, detected_spans: list[dict[str, Any]] | None = None,
+) -> Iterator[tuple[int, str, list[dict[str, Any]]]]:
     """Split at prose boundaries and isolate fragments of overlong protected passages."""
     if limit < 1:
         raise ValueError("chunk limit must be positive")
 
-    detected = mechanics.detect_protected(text)
+    detected = mechanics.detect_protected(text) if detected_spans is None else detected_spans
     # A reference may be defined in another chunk. Carry globally detected
     # links along with user protections, keeping their original offsets.
     links = [span for span in detected if span["kind"] == "markdown_link"]
@@ -50,7 +61,8 @@ def document_chunks(text: str, limit: int, protected_spans: list[dict[str, Any]]
                 projected[-1]["kind"] = "user"
         else:
             projected.append(span.copy())
-    ranges = sorted([(sp["start"], sp["end"]) for sp in [*detected, *projected]] + mechanics._quote_ranges(text, detected))
+    quotes = mechanics._quote_ranges(text, detected, protected_spans)
+    ranges = sorted([(sp["start"], sp["end"]) for sp in [*detected, *projected]] + quotes)
     merged: list[tuple[int, int]] = []
     for left, right in ranges:
         if merged and left < merged[-1][1]:
@@ -154,9 +166,10 @@ def validate_document(text: str, specification: dict[str, Any]) -> dict[str, Any
         previous_end = group.end
 
     combined = []
-    protected = [*manual, *mechanics.detect_protected(text)]
+    detected = mechanics.detect_protected(text)
+    protected = [*manual, *detected]
     current_spans = {}
-    for start, chunk, spans in document_chunks(text, api.MAX_TEXT, manual):
+    for start, chunk, spans in document_chunks(text, api.MAX_TEXT, manual, detected_spans=detected):
         # Document-wide protections still apply to plans made with older
         # chunk boundaries. Artificial chunk edges belong to the saved slice.
         protected.extend({**sp, "start": sp["start"] + start, "end": sp["end"] + start}
@@ -187,7 +200,7 @@ def validate_document(text: str, specification: dict[str, Any]) -> dict[str, Any
         spans = [*resolved, *_edge_spans(text, start, end)]
         protected.extend({**sp, "start": sp["start"] + start, "end": sp["end"] + start} for sp in spans)
         result = patches.validate(chunk, [p.model_dump() for p in group.patches],
-                                  [*spans, *mechanics.detect_protected(chunk)], rule_ids, api.MAX_TEXT * 2)
+                                  [*spans, *project_detected_spans(detected, start, end)], rule_ids, api.MAX_TEXT * 2)
         if not result["valid"]:
             return api.envelope("ok", {**result, "chunk_start": start, "all_patches_checked": False})
         for local in result["resolved_patches"]:

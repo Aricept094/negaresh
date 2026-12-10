@@ -110,7 +110,7 @@ def _text_result(obj: Any, is_error: bool = False) -> types.CallToolResult:
 def _chatgpt_call(name: str, args: dict[str, Any]) -> types.CallToolResult:
     if name == "search":
         query = args.get("query")
-        if not isinstance(query, str) or not query.strip():
+        if not isinstance(query, str) or not query.strip(" \t\r\n"):
             return _text_result({"error": "query must be a non-empty string"}, is_error=True)
         env, err = api.call("search_rules", {"query": query, "limit": 8})
         if err:

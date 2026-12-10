@@ -22,6 +22,7 @@ def _plan(text, limit):
 @pytest.mark.parametrize("text", [
     "یک گزارش خوب برای خواننده مفید است.",
     "بند نخست  \r\nبند بعدی.\r\n",
+    "بند نخست    \r\nبند بعدی.\r\n",
     "می‌پذیرند",
     "یادداشت «متن يك نقل» و توضیح.",
     "مثال: `يك واژه` با توضیح.",
@@ -325,3 +326,216 @@ def test_cli_advisory_findings_keep_document_context_across_forced_splits(tmp_pa
     literary = cli("literary")
     assert not literary["spanning_findings"]
     assert all(f["check"] not in {"M15", "M16"} for c in literary["chunks"] for f in c["check"]["findings"])
+
+
+@pytest.mark.parametrize("limit", [17, 24, 42])
+def test_chunked_validation_preserves_a_list_item_fence(limit, monkeypatch):
+    monkeypatch.setattr(api, "MAX_TEXT", limit)
+    code = "- ```txt\n  متن يك\n\n  دو يك\n  ```"
+    text = code + "\n\nاين يك بند."
+    plan = _plan(text, limit)
+    result = validate_document(text, plan)["data"]
+    assert result["valid"]
+    assert result["revised_text"] == code + "\n\nاین یک بند."
+
+
+def test_protected_identifier_with_unmatched_quote_does_not_hide_document_tail(tmp_path):
+    text = "شناسه «باز و سپس يك گزارش."
+    identifier = text.index("«")
+    source = tmp_path / "source.txt"
+    source.write_text(text, encoding="utf-8")
+    protections = tmp_path / "protected.json"
+    protections.write_text(json.dumps([{"start": identifier, "end": identifier + len("«باز")}]), encoding="utf-8")
+    check = subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "check", source, "--chunk-size", "13", "--protect", protections],
+        check=True, capture_output=True,
+    )
+    document = json.loads(check.stdout)
+    plan = {
+        "document_revision": document["document_revision"],
+        "protected_spans": document["protected_spans"],
+        "chunks": [
+            {"start": c["start"], "end": c["end"], "validation_context": c["check"]["validation_context"],
+             "patches": c["check"]["auto_patch_set"]}
+            for c in document["chunks"] if c["check"]["auto_patch_set"]
+        ],
+    }
+    result = validate_document(text, plan)["data"]
+    assert result["valid"]
+    assert result["revised_text"] == text.replace("يك", "یک")
+
+
+@pytest.mark.parametrize("size", ["25", "45"])
+def test_chunked_cli_checks_footnote_continuation_using_document_context(tmp_path, size):
+    code = "    ~~~txt\r\n    مقدار يك.\r\n    ~~~"
+    source_text = (
+        "بند نخست[^يادداشت].\r\n\r\n[^يادداشت]: اين يك یادداشت است.\r\n\r\n"
+        "    اين يك ادامه است.\r\n\r\n" + code + "\r\n\r\n    اين يك توضیح است.\r\n"
+    )
+    source = tmp_path / "draft.md"
+    source.write_bytes(source_text.encode())
+    check = subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "check", source, "--chunk-size", size],
+        check=True, capture_output=True,
+    )
+    doc = json.loads(check.stdout)
+    assert any(chunk["original_text"].startswith("    اين يك ادامه") for chunk in doc["chunks"])
+    plan = {
+        "document_revision": doc["document_revision"],
+        "protected_spans": doc["protected_spans"],
+        "chunks": [
+            {"start": c["start"], "end": c["end"], "validation_context": c["check"]["validation_context"],
+             "patches": c["check"]["auto_patch_set"]}
+            for c in doc["chunks"] if c["check"]["auto_patch_set"]
+        ],
+    }
+    result = validate_document(source_text, plan)["data"]
+    assert result["valid"]
+    assert result["revised_text"] == source_text.replace("اين يك", "این یک")
+
+
+def test_chunk_start_does_not_create_new_yaml_front_matter(tmp_path):
+    text = "بند نخست.\n\n---\nعنوان: يك یادداشت.\n---\n"
+    source = tmp_path / "draft.md"
+    source.write_bytes(text.encode())
+    check = subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "check", source, "--chunk-size", "30"],
+        check=True, capture_output=True,
+    )
+    doc = json.loads(check.stdout)
+    assert doc["chunks"][1]["original_text"].startswith("---\n")
+    assert not any(c["check"]["detected_protected_spans"] for c in doc["chunks"])
+    plan = {
+        "document_revision": doc["document_revision"],
+        "protected_spans": doc["protected_spans"],
+        "chunks": [
+            {"start": c["start"], "end": c["end"], "validation_context": c["check"]["validation_context"],
+             "patches": c["check"]["auto_patch_set"]}
+            for c in doc["chunks"] if c["check"]["auto_patch_set"]
+        ],
+    }
+    assert validate_document(text, plan)["data"]["revised_text"] == text.replace("يك", "یک")
+
+
+@pytest.mark.parametrize("limit", [8, 17, 27, 120])
+def test_digit_script_consistency_is_reported_once_across_chunks(tmp_path, limit):
+    text = "در نوبت نخست ۱۲ نامه رسید.\n\nدر نوبت دوم 18 نامه رسید."
+    source = tmp_path / "source.txt"
+    source.write_bytes(text.encode())
+    checked = subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "check", source, "--chunk-size", str(limit), "--profile", "professional"],
+        check=True, capture_output=True,
+    )
+    doc = json.loads(checked.stdout)
+    found = [
+        (c["start"] + f["start"], f["text"], f["rule_ids"], f["candidate_patch"])
+        for c in doc["chunks"] for f in c["check"]["findings"] if f["check"] == "M03"
+    ]
+    found.extend((f["start"], f["text"], f["rule_ids"], f["candidate_patch"])
+                 for f in doc["spanning_findings"] if f["check"] == "M03")
+    assert found == [(text.index("18"), "18", ["PUN-010"], None)]
+
+
+@pytest.mark.parametrize("size", [7, 22, 60])
+def test_cli_reports_ezafe_consistency_across_chunks(tmp_path, size):
+    text = "خانهٔ نخست روشن بود.\n\nخانه‌ی دوم تاریک بود."
+    source = tmp_path / "source.txt"
+    source.write_bytes(text.encode())
+    checked = subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "check", source, "--chunk-size", str(size), "--profile", "professional"],
+        check=True, capture_output=True,
+    )
+    doc = json.loads(checked.stdout)
+    findings = [
+        (c["start"] + f["start"], f["text"], f["candidate_patch"])
+        for c in doc["chunks"] for f in c["check"]["findings"] if f["check"] == "M12"
+    ]
+    findings.extend((f["start"], f["text"], f["candidate_patch"])
+                    for f in doc["spanning_findings"] if f["check"] == "M12")
+    assert findings == [(text.index("ه‌ی"), "ه‌ی", None)]
+
+
+@pytest.mark.parametrize("limit", [11, 16, 32])
+@pytest.mark.parametrize("text,marks", [
+    ("در گزارش (توضیح نخست [نکتهٔ فرعی] و توضیح دوم) ثبت شد.", []),
+    ("در گزارش (توضیح نخست [نکتهٔ فرعی] و توضیح دوم ثبت شد.", ["("]),
+    ("فهرست:\n۱) توضیح نخست و نکتهٔ کوتاه.\nنتیجه با نشانهٔ اضافی ] آمده است.", ["]"]),
+])
+def test_bracket_balance_uses_original_document_offsets(tmp_path, limit, text, marks):
+    source = tmp_path / "source.txt"
+    source.write_bytes(text.encode())
+    checked = subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "check", source, "--chunk-size", str(limit)],
+        check=True, capture_output=True,
+    )
+    doc = json.loads(checked.stdout)
+    found = [
+        (c["start"] + f["start"], f["text"])
+        for c in doc["chunks"] for f in c["check"]["findings"] if f["check"] == "M13"
+        and f["candidate_patch"] is None
+    ]
+    assert found == [(text.index(mark), mark) for mark in marks]
+
+
+@pytest.mark.parametrize("size", [12, 18, 41])
+@pytest.mark.parametrize("text", [
+    "این نمونه \u2066English sample section\u2069 در همین بند آمده است.",
+    "به نام خدا. مقدمهٔ این گزارش English و سپس یک توضیح کامل فارسی دارد.",
+    "Python زبانی است که برنامه‌نویسان زیادی آن را دوست دارند. نشانگر \u2069 اضافی است.",
+])
+def test_direction_controls_keep_original_line_context_and_chunk_candidate_offsets(tmp_path, size, text):
+    source = tmp_path / "source.txt"
+    source.write_bytes(text.encode())
+    checked = subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "check", source, "--chunk-size", str(size)],
+        check=True, capture_output=True,
+    )
+    doc = json.loads(checked.stdout)
+    expected = [
+        (f["start"], f["end"], f["text"], f["candidate_patch"])
+        for f in mechanics.check(text)["findings"] if f["check"] == "M11"
+    ]
+    actual = []
+    for c in doc["chunks"]:
+        for f in c["check"]["findings"]:
+            if f["check"] != "M11":
+                continue
+            candidate = f["candidate_patch"]
+            if candidate is not None:
+                assert c["original_text"][candidate["start"]:candidate["end"]] == candidate["before"]
+                candidate = {**candidate, "start": c["start"] + candidate["start"],
+                             "end": c["start"] + candidate["end"]}
+            actual.append((c["start"] + f["start"], c["start"] + f["end"], f["text"], candidate))
+    assert actual == expected
+
+
+@pytest.mark.parametrize("limit", [6, 11, 17])
+@pytest.mark.parametrize("text", [
+    "شمارهٔ سند ۱۲.۵ ثبت شد.",
+    "این مبلغ ۱٬۲۳۴.۵۶ تومان است.",
+    "رشد شاخص ۵ % در گزارش ثبت شد.",
+    "قیمت و نرخ ۰,۱۲۳ ثبت شد.",
+])
+def test_numeric_advice_uses_complete_values_and_original_labels(tmp_path, limit, text):
+    source = tmp_path / "source.txt"
+    source.write_bytes(text.encode())
+    checked = subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "check", source, "--chunk-size", str(limit), "--profile", "professional"],
+        check=True, capture_output=True,
+    )
+    doc = json.loads(checked.stdout)
+
+    def absolute(finding, shift):
+        candidate = finding["candidate_patch"]
+        if candidate is not None:
+            candidate = {**candidate, "start": candidate["start"] + shift, "end": candidate["end"] + shift}
+        return (finding["start"] + shift, finding["end"] + shift, finding["action"], finding["rule_ids"], candidate)
+
+    expected = [absolute(f, 0) for f in mechanics.check(text, profile_id="professional")["findings"] if f["check"] == "M03"]
+    actual = [
+        absolute(f, c["start"]) for c in doc["chunks"] for f in c["check"]["findings"] if f["check"] == "M03"
+    ]
+    across = [absolute(f, 0) for f in doc["spanning_findings"] if f["check"] == "M03"]
+    assert sorted(actual + across, key=lambda finding: finding[:2]) == expected
+    if limit == 6 and "۱٬۲۳۴.۵۶" in text:
+        assert across

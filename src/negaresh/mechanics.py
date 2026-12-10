@@ -9,10 +9,14 @@ from __future__ import annotations
 import re
 import unicodedata
 from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
 from typing import Any
 
 from .corpus import Corpus, load
-from .markdown import front_matter_end, protected_links
+from .markdown import (
+    CITATION_KEY, FOOTNOTE_MARKER, LIST_FENCE_OPENER, MATH_DELIMITERS, PANDOC_ATTRIBUTES,
+    footnote_body, front_matter_end, linked_headings, list_fence_end, protected_links,
+)
 from .patches import ProtectedRanges, checked_revision
 from .textutil import ARABIC_DIGITS, DIACRITICS, LETTER_CLASS, NON_JOINING, PERSIAN_DIGITS, ZWNJ, is_persian_letter
 
@@ -34,8 +38,12 @@ _HTML_MARKUP = (
 _PROTECT_RE = re.compile(
     r"^ {0,3}(?P<bt>`{3,})(?!`)[^`\n]*(?=\n|\Z).*?(?:^ {0,3}(?P=bt)`*[ \t]*\r?$|\Z)"
     r"|^ {0,3}(?P<tilde>~{3,})(?!~)[^\n]*(?=\n|\Z).*?(?:^ {0,3}(?P=tilde)~*[ \t]*\r?$|\Z)"
+    rf"|{LIST_FENCE_OPENER}"
+    rf"|(?P<footnote>{FOOTNOTE_MARKER})"
     r"|^ {0,3}>[^\n]*(?:\n(?![ \t]*\r?$| {0,3}(?:[#>`~]|[-+*] |\d+[.)] ))[^\n]+)*"
     rf"|{_HTML_MARKUP}"
+    rf"|{MATH_DELIMITERS}"
+    rf"|{PANDOC_ATTRIBUTES}|(?P<citation>{CITATION_KEY})"
     r"|~~~.*?~~~|(?<!`)(?P<ticks>`+)(?!`)(?:(?!\n[ \t\r]*\n).)+?(?<!`)(?P=ticks)(?!`)|^(?: {4}|\t)[^\n]*|https?://[^\s<>«»]+|www\.[^\s<>«»]+"
     r"|(?<![\w.+-])[\w.+-]+@[\w-]+\.[\w.-]+",
     re.S | re.M,
@@ -90,12 +98,13 @@ _DECIMAL_DIGITS = PERSIAN_DIGITS + ARABIC_DIGITS + _ASCII_DIGITS
 _NUMBER_TOKEN = re.compile(rf"[{_DECIMAL_DIGITS}]+(?:[,.،٫٬][{_DECIMAL_DIGITS}]+)*")
 _ARABIC_TO_PERSIAN = str.maketrans(ARABIC_DIGITS, PERSIAN_DIGITS)
 _LATIN_PERCENT = re.compile(r" *%")
+_RIGHT_OPERAND = re.compile(rf"[ \t]*(?:\([ \t]*)?(?:[+−-][ \t]*)?[{_DECIMAL_DIGITS}]")
+_LEFT_OPERAND = re.compile(rf"[{_DECIMAL_DIGITS}](?:[ \t]+|[ \t]*[%×÷*/=^][ \t]*)$")
 _SPACED_DOTS = re.compile(r"[ \t]*\.")
 _NUMERIC_LABEL = re.compile(
     r"(?<!\w)(?:تاریخ|نسخه|ویرایش|فصل|بخش|جدول|شکل|بند|ماده|"
     r"شماره(?:[ٔ‌ی]*[ \t]+(?:سند|پرونده|قرارداد|مرجع|مدرک))?)[ٔ‌ی]*[ \t]*:?[ \t]*$"
 )
-_NUM_MARKS = str.maketrans({",": "٬", "،": "٬"})
 _BIDI_EMBED = "\u202A\u202B\u202D\u202E"
 _BIDI_ISOLATE = "\u2066\u2067\u2068"
 _AR_ONLY = re.compile("[ةىأإ\u064B-\u0652]|(?<![\u0622-\u06CC])ال(?=[\u0622-\u06CC])")
@@ -103,19 +112,45 @@ _AR_PERSIAN_ONLY = re.compile("[پچژگ]")
 _PAIRS = {"(": ")", "«": "»", "[": "]", "{": "}"}
 
 
+def _literal_spans(text: str, pos: int = 0, *, footnotes: bool = True) -> list[tuple[int, int, str]]:
+    spans = []
+    while match := _PROTECT_RE.search(text, pos):
+        pos = match.end()
+        if match["footnote"] is not None:
+            if footnotes:
+                body, local, original, pos = footnote_body(text, pos)
+                for start, end, kind in _literal_spans(body, footnotes=False):
+                    if end == len(body) and pos < len(text) and body[end - 1] == "\n":
+                        end -= 1  # the line break still separates the trailing prose
+                    first = bisect_right(local, start) - 1
+                    last = bisect_right(local, end - 1) - 1
+                    spans.append((original[first] + start - local[first],
+                                  original[last] + end - local[last], kind))
+            continue
+        if match["list_prefix"] is not None:
+            marker = match["list_ticks"] or match["list_tildes"]
+            pos = list_fence_end(text, pos, len(match["list_prefix"].expandtabs(4)), marker)
+        kind = "html_markup" if match["html_markup"] else "markdown_citation" if match["citation"] else "auto"
+        spans.append((match.start(), pos, kind))
+    return spans
+
+
 def detect_protected(text: str) -> list[dict[str, Any]]:
     metadata_end = front_matter_end(text)
-    spans = [(m.start(), m.end(), "html_markup" if m.group("html_markup") else "auto")
-             for m in _PROTECT_RE.finditer(text, metadata_end)]
+    spans = _literal_spans(text, metadata_end)
     if metadata_end:
         spans.insert(0, (0, metadata_end, "markdown_metadata"))
-    links = protected_links(text, [(a, b) for a, b, _ in spans])
+    literals = [(a, b) for a, b, _ in spans]
+    links, fragments = protected_links(text, literals, [a for a, _, kind in spans if kind == "markdown_citation"])
     merged: list[tuple[int, int, str]] = []
     spans.extend((a, b, "markdown_link") for a, b in links)
+    spans.extend((a, b, "markdown_heading") for a, b in linked_headings(text, literals, links, fragments))
     for start, end, kind in sorted(spans):
         if merged and start < merged[-1][1]:
             left, right, previous_kind = merged[-1]
-            merged[-1] = left, max(end, right), kind if kind == "markdown_link" else previous_kind
+            if previous_kind != "markdown_heading" and kind in {"markdown_heading", "markdown_link"}:
+                previous_kind = kind
+            merged[-1] = left, max(end, right), previous_kind
         else:
             merged.append((start, end, kind))
     return [{"start": start, "end": end, "kind": kind} for start, end, kind in merged]
@@ -134,6 +169,8 @@ def _is_measurement_mark(text: str, pos: int) -> bool:
 
 def _scan_quotes(
     text: str, detected: list[dict[str, Any]],
+    protected: list[dict[str, Any]] | None = None,
+    *, ignored_openers: set[int] | None = None,
 ) -> tuple[list[tuple[int, int]], dict[int, tuple[int, int | None]]]:
     """Return outer ranges and a map from each paired mark to its partner and parent opener."""
     closers = {"«": "»", "“": "”", "‘": "’", '"': '"'}
@@ -154,6 +191,8 @@ def _scan_quotes(
             span_index += 1
         if span_index < len(spans) and spans[span_index][0] <= i:
             continue
+        if ignored_openers and i in ignored_openers:
+            continue
         if ch == '"' and _escaped_double_quote(text, i):
             continue
         if ch == "’" and i and i + 1 < len(text) and text[i - 1].isalpha() and text[i + 1].isalpha():
@@ -168,12 +207,21 @@ def _scan_quotes(
         elif ch in closers and not _is_measurement_mark(text, i):
             stack.append((closers[ch], i))
     if stack:
+        if protected:
+            boundaries = ProtectedRanges(protected)
+            unmatched = {start for _, start in stack if boundaries.touched(text, start, start + 1)}
+            if unmatched:
+                # Keep paired quotes even when one delimiter is protected.
+                # An unmatched mark inside a protected identifier is literal.
+                return _scan_quotes(text, detected, ignored_openers=unmatched)
         ranges.append((stack[0][1], len(text)))
     return ranges, pairs
 
 
-def _quote_ranges(text: str, detected: list[dict[str, Any]]) -> list[tuple[int, int]]:
-    return _scan_quotes(text, detected)[0]
+def _quote_ranges(
+    text: str, detected: list[dict[str, Any]], protected: list[dict[str, Any]] | None = None,
+) -> list[tuple[int, int]]:
+    return _scan_quotes(text, detected, protected)[0]
 
 
 def _prose_only(text: str, protected: list[dict[str, Any]]) -> str:
@@ -293,10 +341,10 @@ def _check_letters(c: _Collector) -> None:
             continue  # these letters participate in a different NFC letter
         ch = m.group()
         target = {"ي": "ی", "ك": "ک", "ى": "ی"}[ch]
-        s, e, quoted = _segment_bounds(text, m.start())
+        s, e, quoted = _segment_bounds(c.prose, m.start())
         if (s, e) not in arabic_seen:
-            arabic_seen[(s, e)] = _looks_arabic(text[s:e])
-        cited = (quoted and e - s <= 40) or "عربی" in text[max(0, m.start() - 40): m.end() + 40]
+            arabic_seen[(s, e)] = _looks_arabic(c.prose[s:e])
+        cited = (quoted and e - s <= 40) or "عربی" in c.prose[max(0, m.start() - 40): m.end() + 40]
         if arabic_seen[(s, e)] or cited:
             c.add("M01", m.start(), m.end(),
                   f"حرف عربی «{ch}» در عبارتی که عربی به نظر می‌رسد یا نقل شده است؛ اگر نقل عربی است تغییر ندهید",
@@ -330,8 +378,8 @@ def _check_letters(c: _Collector) -> None:
 
 def _numeric_separators(run: str) -> str | None:
     """Return a value-preserving spelling for a documented number pattern."""
-    groups = re.split(r"[,.،٫٬]", run)
-    if len(groups[0]) > 1 and groups[0].startswith("۰"):
+    first = re.split(r"[,.،٫٬]", run, maxsplit=1)[0]
+    if len(first) > 1 and first.startswith("۰"):
         return None  # may be an identifier
     decimal = "٫" if "٫" in run else "." if run.count(".") == 1 else None
     if decimal:
@@ -340,23 +388,22 @@ def _numeric_separators(run: str) -> str | None:
         integer, fraction = run.split(decimal)
         if not fraction.isdecimal():
             return None
-        if decimal == "." and integer.isdecimal() and len(fraction) == 3:
+        if decimal == "." and integer.isdecimal() and integer != "۰" and len(integer) <= 3 and len(fraction) == 3:
             return None  # ۱.۲۳۴ may have either a decimal or a group separator
     else:
         integer, fraction = run, ""
     parts = re.split(r"[,.،٬]", integer)
-    if len(parts) > 1 and (len(parts[0]) > 3 or any(len(part) != 3 for part in parts[1:])):
-        return None
-    if "." in integer:
+    if "." in integer and decimal != "٫":
         return None  # multiple dots may be an edition, date, or component number
-    converted = integer.translate(_NUM_MARKS)
-    return converted + ("٫" + fraction if fraction else "")
+    if len(parts) > 1:
+        if first == "۰" or len(first) > 3 or any(len(part) != 3 for part in parts[1:]):
+            return None
+        if len(parts) == 2 and not decimal and "٬" not in integer:
+            return None  # a lone comma can be a decimal marker or list separator
+    return "٬".join(parts) + ("٫" + fraction if fraction else "")
 
 
-def _check_digits(c: _Collector) -> None:
-    text = c.prose
-    latin = None
-    has_fa = False
+def _number_runs(text: str) -> Iterator[tuple[re.Match[str], int]]:
     for m in _NUMBER_TOKEN.finditer(text):
         run = m[0]
         before = text[max(0, m.start() - 48):m.start()]
@@ -366,6 +413,38 @@ def _check_digits(c: _Collector) -> None:
                 or re.match(rf"[/:–-][{_DECIMAL_DIGITS}]", after)):
             continue  # a technical label, date component or machine-formatted value
         scripts = sum(any(ch in digits for ch in run) for digits in (_ASCII_DIGITS, PERSIAN_DIGITS, ARABIC_DIGITS))
+        yield m, scripts
+
+
+def _check_digit_consistency(c: _Collector, prose: str) -> None:
+    if "M03" in c.off:
+        return
+    latin = None
+    has_fa = False
+    previous = ""
+    scanned = 0
+    for m, scripts in _number_runs(prose):
+        if scripts != 1:
+            continue
+        if m[0][0] in PERSIAN_DIGITS:
+            has_fa = True
+        elif latin is None and m[0][0] in _ASCII_DIGITS:
+            previous = next((ch for ch in reversed(prose[scanned:m.start()]) if ch.isalpha()), previous)
+            scanned = m.end()
+            if not _is_latin(previous):
+                latin = m
+        if has_fa and latin is not None:
+            c.add("M03", latin.start(), latin.end(), "رقم فارسی و لاتین در متن؛ شیوهٔ رقم‌نویسی را یک‌دست کنید",
+                  severity="advisory", rule_ids=["PUN-010"])
+            return
+
+
+def _check_digits(c: _Collector) -> None:
+    if "M03" in c.off:
+        return
+    text = c.prose
+    for m, scripts in _number_runs(text):
+        run = m[0]
         if scripts > 1:
             c.add("M03", m.start(), m.end(), "رقم‌های این عدد از چند شیوه‌اند؛ صورت اصلی را بررسی و رقم‌ها را یک‌دست کنید",
                   severity="advisory", rule_ids=["PUN-010"])
@@ -375,12 +454,9 @@ def _check_digits(c: _Collector) -> None:
                   after=run.translate(_ARABIC_TO_PERSIAN), force_flag=True, rule_ids=["PUN-010"])
             continue
         if run[0] in _ASCII_DIGITS:
-            if latin is None and not _is_latin(c.letter_near(m.start() - 1, -1)):
-                latin = m
             continue
-        has_fa = True
         percent = _LATIN_PERCENT.match(text, m.end())
-        if percent:
+        if percent and not _RIGHT_OPERAND.match(text, percent.end()):
             c.add("M03", percent.start(), percent.end(), "نشانهٔ درصد لاتین «%» با رقم فارسی؛ «٪» بی‌فاصله پس از رقم",
                   after="٪", rule_ids=["PUN-003"])
         if run.isdecimal():
@@ -397,10 +473,9 @@ def _check_digits(c: _Collector) -> None:
         else:
             c.add("M03", m.start(), m.end(), f"نشانه‌گذاری عدد فارسی را یک‌دست کنید: {fixed}",
                   after=fixed, force_flag=True, rule_ids=["PUN-003"])
-    if has_fa and latin is not None:
-        c.add("M03", latin.start(), latin.end(), "رقم فارسی و لاتین در متن؛ شیوهٔ رقم‌نویسی را یک‌دست کنید",
-              severity="advisory", rule_ids=["PUN-010"])
     for m in re.finditer(rf"(?<![{PERSIAN_DIGITS}0-9\w\u200E])[-\u2212](?=[{PERSIAN_DIGITS}])", text):
+        if _LEFT_OPERAND.search(text, max(0, m.start() - 48), m.start()):
+            continue
         c.add("M03", m.start(), m.end(),
               "نشانهٔ منفی پیش از رقم فارسی در متن راست‌به‌چپ سمت راستِ عدد نمایش داده می‌شود؛ "
               "«منفی ۵» بنویسید، یا صورت CLDR: LRM و «−» (U+200E U+2212)",
@@ -464,8 +539,8 @@ def _check_spaces(c: _Collector) -> None:
         c.add("M06", m.end(1), m.end(1), "میان عدد و واحد فاصله بگذارید (۵ کیلو)", after=" ",
               force_flag=True, severity="advisory", rule_ids=["TRM-001"])
     for m in re.finditer(r"(?<=\S)[ \t]+(?=\r?\n|$)", text):
-        if m.group() == "  " and text[m.end(): m.end() + 1] in ("\n", "\r"):
-            continue  # Markdown line break
+        if m[0].endswith("  ") and text.startswith(("\n", "\r\n"), m.end()):
+            continue  # Markdown can use two or more spaces for a hard line break.
         c.add("M06", m.start(), m.end(), "فاصلهٔ اضافی در پایان سطر", after="", rule_ids=["PUN-012"])
 
 
@@ -573,13 +648,12 @@ def _check_quotation_marks(c: _Collector, pairs: dict[int, tuple[int, int | None
               after=target, severity="advisory", force_flag=True)
 
 
-def _check_marks(c: _Collector) -> None:
+def _check_kashida(c: _Collector) -> None:
     text = c.prose
     for m in re.finditer(rf"(?<=[{L}])ـ+(?=[{L}])", text):
         c.add("M10", m.start(), m.end(),
               "کشیده (ـ) میان حروف؛ اگر به‌جای خط تیره میان دو واژه آمده است، آن را با فاصله یا «–» بنویسید",
               severity="advisory", force_flag=True)
-    _check_controls(c)
 
 
 def _beside_mixed(text: str, i: int) -> bool:
@@ -607,6 +681,8 @@ def _shaping_joiner(text: str, i: int) -> bool:
 
 def _check_controls(c: _Collector) -> None:
     """M11, in tiers: overrides and unbalanced controls matter; marks and isolates in mixed text are normal."""
+    if "M11" in c.off:
+        return
     text = c.prose
     rtl_anchors = set()
     for para_m in re.finditer(r"[^\n]+", text):
@@ -671,9 +747,14 @@ def _check_hamza_he(c: _Collector) -> None:
         c.add("M12", m.start(), m.end(), "«ۀ» (U+06C0) را با «ه» و همزهٔ بالا (U+0647 U+0654) بنویسید: «هٔ»؛ "
               "«ۀ» در یکسان‌سازی یونی‌کد به «ە» (حرف کردی) و همزه شکسته می‌شود و جست‌وجو را خراب می‌کند",
               after="هٔ", severity="advisory")
+
+
+def _check_ezafe_consistency(c: _Collector, prose: str) -> None:
+    if "M12" in c.off:
+        return
     styles = {
-        "هٔ": [m.span() for m in re.finditer("ۀ|هٔ", text)],
-        "ه‌ی": [m.span() for m in re.finditer(rf"ه{ZWNJ}ی(?![{L}{ZWNJ}])", text)],
+        "هٔ": [m.span() for m in re.finditer("ۀ|هٔ", prose)],
+        "ه‌ی": [m.span() for m in re.finditer(rf"ه{ZWNJ}ی(?![{L}{ZWNJ}])", prose)],
     }
     used = {k: v for k, v in styles.items() if v}
     if len(used) < 2:
@@ -687,7 +768,9 @@ def _check_hamza_he(c: _Collector) -> None:
                   severity="advisory")
 
 
-def _check_brackets(c: _Collector) -> None:
+def _check_bracket_balance(c: _Collector) -> None:
+    if "M13" in c.off:
+        return
     text = c.prose
     stack: list[tuple[str, int]] = []
     closers = {v: k for k, v in _PAIRS.items()}
@@ -703,7 +786,10 @@ def _check_brackets(c: _Collector) -> None:
                 c.add("M13", i, i + 1, f"«{ch}» بدون نشانهٔ آغاز", severity="advisory")
     for ch, i in stack:
         c.add("M13", i, i + 1, f"«{ch}» بسته نشده است", severity="advisory")
-    for m in re.finditer(r"([(«\[]) +|(?<! ) +([)»\]])", text):
+
+
+def _check_bracket_spacing(c: _Collector) -> None:
+    for m in re.finditer(r"([(«\[]) +|(?<! ) +([)»\]])", c.prose):
         c.add("M13", m.start(), m.end(), "فاصله در درون پرانتز یا گیومه", after=(m.group(1) or m.group(2)),
               severity="advisory", force_flag=True)
 
@@ -849,21 +935,28 @@ def _check_structures(c: _Collector, corpus: Corpus, prose: str) -> None:
 def _check_advisories(c: _Collector, corpus: Corpus) -> None:
     quotations = [{"start": start, "end": end} for start, end in c.quotes]
     prose = _prose_only(c.prose, quotations)
+    _check_digits(c)
+    _check_digit_consistency(c, prose)
+    _check_ezafe_consistency(c, prose)
+    _check_controls(c)
+    _check_bracket_balance(c)
     _check_phrases(c, corpus, prose)
     _check_structures(c, corpus, prose)
 
 
 def document_advisory_findings(
     text: str, profile_id: str | None, protected_spans: list[dict[str, Any]],
+    *, detected_spans: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
-    """Evaluate listed expressions and sentence patterns before dividing a document."""
+    """Evaluate advisories that need the original text before dividing a document."""
     corpus = load()
     profile = corpus.profiles.get(profile_id or "", {})
     off = set(profile.get("mechanics", {}).get("off", []))
-    if {"M15", "M16"} <= off:
+    if {"M03", "M11", "M12", "M13", "M15", "M16"} <= off:
         return []
-    detected = detect_protected(text)
-    collector = _Collector(text, [*protected_spans, *detected], set(), off, _quote_ranges(text, detected))
+    detected = detect_protected(text) if detected_spans is None else detected_spans
+    collector = _Collector(text, [*protected_spans, *detected], set(), off,
+                           _quote_ranges(text, detected, protected_spans))
     _check_advisories(collector, corpus)
     rules = _rules_by_check(corpus)
     for finding in collector.items:
@@ -886,19 +979,20 @@ def check(
     protected_spans: list[dict[str, Any]] | None = None,
     corpus: Corpus | None = None,
     advisory_findings: list[dict[str, Any]] | None = None,
+    detected_spans: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     corpus = corpus or load()
-    detected = detect_protected(text)
+    detected = detect_protected(text) if detected_spans is None else detected_spans
     protected = [*(protected_spans or []), *detected]
     profile = corpus.profiles.get(profile_id or "", {})
     mech = profile.get("mechanics", {})
     patch_checks = set(mech.get("patch", DEFAULT_PATCH_CHECKS)) if profile_id else set(DEFAULT_PATCH_CHECKS)
     off = set(mech.get("off", []))
-    quotes, quote_pairs = _scan_quotes(text, detected)
+    quotes, quote_pairs = _scan_quotes(text, detected, protected_spans)
     c = _Collector(text, protected, patch_checks, off, quotes)
     _check_quotation_marks(c, quote_pairs)
-    for fn in (_check_letters, _check_digits, _check_punct, _check_spaces, _check_zwnj, _check_affixes,
-               _check_marks, _check_hamza_he, _check_brackets):
+    for fn in (_check_letters, _check_punct, _check_spaces, _check_zwnj, _check_affixes,
+               _check_kashida, _check_hamza_he, _check_bracket_spacing):
         fn(c)
     _check_variants(c, corpus)
     if advisory_findings is None:

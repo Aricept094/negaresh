@@ -147,7 +147,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"negaresh: invalid protected spans JSON: {exc.msg}", file=sys.stderr)
                 return 2
         if (args.chunked or args.chunk_size is not None) and text:
-            from .document import document_chunks
+            from .document import document_chunks, project_detected_spans
             from pydantic import ValidationError
             from . import mechanics, patches
 
@@ -165,26 +165,36 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             chunks = []
             outcomes = {"findings_omitted": 0, "auto_patch_set_omitted": 0}
-            pieces = list(document_chunks(text, args.chunk_size or api.MAX_TEXT, manual))
+            detected = mechanics.detect_protected(text)
+            pieces = list(document_chunks(text, args.chunk_size or api.MAX_TEXT, manual, detected_spans=detected))
             protected_document = [*manual, *(
                 {**span, "start": span["start"] + start, "end": span["end"] + start}
                 for start, _, protected in pieces for span in protected if span["kind"] == "document"
             )]
-            advisories = iter(mechanics.document_advisory_findings(text, context.profile_id, protected_document))
+            advisories = iter(mechanics.document_advisory_findings(
+                text, context.profile_id, protected_document, detected_spans=detected,
+            ))
             finding = next(advisories, None)
             spanning = []
             for start, chunk, protected in pieces:
                 end = start + len(chunk)
                 local = []
                 while finding is not None and finding["start"] < end:
+                    candidate = finding["candidate_patch"]
                     if finding["end"] <= end:
-                        local.append({**finding, "start": finding["start"] - start, "end": finding["end"] - start})
+                        if candidate is not None:
+                            candidate = {**candidate, "start": candidate["start"] - start, "end": candidate["end"] - start}
+                        local.append({**finding, "start": finding["start"] - start,
+                                      "end": finding["end"] - start, "candidate_patch": candidate})
                     else:
                         ids = finding.pop("rule_ids_override")
-                        spanning.append({**finding, "rule_ids": ids})
+                        if candidate is not None:
+                            candidate = {**candidate, "rule_ids": ids}
+                        spanning.append({**finding, "rule_ids": ids, "candidate_patch": candidate})
                     finding = next(advisories, None)
                 args_for_chunk = api.CheckMechanicsInput(text=chunk, protected_spans=protected, context=context)
-                env = api.check_mechanics(args_for_chunk, advisory_findings=local)
+                env = api.check_mechanics(args_for_chunk, advisory_findings=local,
+                                          detected_spans=project_detected_spans(detected, start, end))
                 if env["error"]:
                     _out(env)
                     return 1

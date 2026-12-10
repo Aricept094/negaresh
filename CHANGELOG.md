@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.8
+
+- Add six source-backed draft rules covering citations, published corrections, translation editions, manuscript inventories, heading hierarchy, and proof-stage cross-references. The corpus now contains 199 rules, including 193 reviewed rules.
+- Improve Persian rule retrieval for punctuation marks, invisible characters, and questions that cite one or more rule IDs.
+- Use whole-document context for numeric formatting, digit script, ezafe, bracket balance, direction controls, and style checks. Keep accurate offsets for findings and candidate edits that cross chunk boundaries.
+- Preserve Markdown and Pandoc citations, formulas, and internal anchors during checks and patch validation.
+
 ## 0.4.7
 
 - Improve rule search for natural Persian questions about grammar, usage, punctuation, and numbers. The corpus contains 193 rules.
