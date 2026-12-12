@@ -13,6 +13,8 @@ At every level the INT rules apply.
 
 When the user supplies the source alongside a Persian translation for editing, use INT-007 to check meaning and scope the report to the passages compared.
 
+When checking a report against its tables, use draft rule INT-017 to match each cited number to the relevant row, column, unit, and denominator. Report unresolved differences to the author with both values and their locations.
+
 ## Order of work
 
 For naturalizing and substantive editing, rebuild first and polish after, because a rebuilt sentence makes earlier character fixes useless:
@@ -78,6 +80,6 @@ Rules for the report:
 - `check_mechanics`: `{"text": "...", "context": {"profile_id": "academic"}}`. Optional `protected_spans`: `[{"start": 10, "end": 42}]` or a locator.
 - `validate_patches`: `{"text_revision": "sha256:...", "patches": [{"patch_id": "p1", "start": 7, "end": 8, "before": " ", "after": "‌", "rule_ids": ["ORT-003"]}]}`. Offsets are Unicode code points in the original text. You can pass the items of `auto_patch_set` as they are, plus your own patches with new `patch_id`s; two patches may not touch the same characters. Copy both `text_revision` and `protected_spans` from the check’s `validation_context`. For `original_text_required` (HTTP) or `text_not_held` (stdio), resend the exact checked chunk as `original_text` with those fields.
 - In a chunked CLI edit plan, add reviewed candidates from `spanning_findings` to `document_patches`. Give each candidate a unique `patch_id` and keep its document-relative offsets. Use an empty `chunks` list if there are no chunk edits.
-- With the `negaresh` command, put the same revision, spans and patch list in a JSON object and run `uvx --from "negaresh>=0.4.9" negaresh validate FILE PATCHES.json --out REVISED_FILE` on the exact file you checked.
+- With the `negaresh` command, put the same revision, spans and patch list in a JSON object and run `uvx --from "negaresh>=0.4.10" negaresh validate FILE PATCHES.json --out REVISED_FILE` on the exact file you checked.
 - `check_mechanics` check IDs: M01 Arabic letters, M02 presentation forms, M03 digits, M04 spacing around punctuation, M05 Latin punctuation, M06 spaces, M07 half-space misuse, M08 half-space with «می»، «ها»، «تر/ترین», M09 straight quotes, M10 kashida, M11 invisible characters, M12 mixed ezafe marks, M13 brackets and guillemets, M14 variant spellings, M15 listed expressions to replace (calques, padded or archaic expressions), M16 sentence shapes typical of translated or machine Persian (flags that point to a rebuild rule). No M15 or M16 finding does not mean the sentences are natural.
 - `search_rules`: `{"query": "را پیش از که", "category": "grammar"}`. `get_rule`: `{"rule_id": "GRM-009"}`.

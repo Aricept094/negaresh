@@ -18,7 +18,7 @@ from .markdown import MarkdownStructure
 from .textutil import revision_of
 
 MAX_HELD_TEXTS = 8
-_SELF_DELIMITED = {"html_markup", "markdown_hard_break", "markdown_table", "tab_separator"}
+_SELF_DELIMITED = {"html_markup", "markdown_hard_break", "markdown_table", "tab_separator", "utf8_bom"}
 # A remote (HTTP) server is shared by many clients and keeps no texts: one client could otherwise read back
 # or evict another client's text. The stdio server serves one client and keeps the last few texts.
 HOLD_ENABLED = ContextVar("hold_enabled", default=True)
@@ -232,7 +232,8 @@ def validate(
         needs_separator = sp.get("kind") not in _SELF_DELIMITED
         joined_left = needs_separator and start in edited_ends and left > 0 and not text[left - 1].isspace()
         joined_right = needs_separator and end in starts and right < len(text) and not text[right].isspace()
-        if joined_left or joined_right or text[left:right] != original[start:end]:
+        moved_bom = start == 0 and left != 0 and original.startswith("\ufeff")
+        if joined_left or joined_right or moved_bom or text[left:right] != original[start:end]:
             out.update(valid=False, resolved_patches=[], issues=[{"code": "protected_span", "span": sp}])
             return out
     if len(text) > max_total:
@@ -240,18 +241,26 @@ def validate(
         return out
     if ordered and markdown_structure and (
         markdown_structure.links or markdown_structure.heading_targets or markdown_structure.table_rows
-        or markdown_structure.hard_breaks
+        or markdown_structure.footnotes or markdown_structure.code_fences or markdown_structure.hard_breaks
     ):
         from .mechanics import detect_protected_with_structure
 
         _, revised_structure = detect_protected_with_structure(text)
+        for opener, fence in markdown_structure.code_fences.items():
+            shift = shifts[bisect_right(ends, opener)]
+            revised_fence = revised_structure.code_fences.get(opener + shift)
+            if revised_fence is None or revised_fence.end != fence.end + shift or revised_fence.indent != fence.indent:
+                out.update(valid=False, resolved_patches=[], issues=[
+                    {"code": "markdown_code_fence", "start": opener, "end": fence.end},
+                ])
+                return out
         revised_links = {(link.opener, link.end): link for link in revised_structure.links}
         for link in markdown_structure.links:
             revised_opener = link.opener + shifts[bisect_right(ends, link.opener)]
             revised_end = link.end + shifts[bisect_right(ends, link.start)]
             revised_link = revised_links.get((revised_opener, revised_end))
             code = None
-            if revised_link is None:
+            if revised_link is None or revised_link.is_image != link.is_image:
                 code = "markdown_link_structure"
             elif revised_link.reference_target != link.reference_target:
                 code = "markdown_reference_target"
@@ -276,22 +285,85 @@ def validate(
                 ])
                 return out
         insertions = {p["start"]: p["after"] for p in ordered if p["start"] == p["end"]}
-        for (start, end), columns in markdown_structure.table_rows.items():
+        for opener, note in markdown_structure.footnotes.items():
+            end = note.end
+            revised_opener = opener + shifts[bisect_right(ends, opener)]
+            revised_note = revised_structure.footnotes.get(revised_opener)
+            index = bisect_right(ends, end)
+            edge = end + shifts[index]
+            # Text inserted exactly at the boundary can extend the note or
+            # start a separate block. Existing text must stay on its side.
+            earliest = edge - len(insertions.get(end, ""))
+            crosses_end = index < len(ordered) and ordered[index]["start"] < end
+            if crosses_end:
+                change = ordered[index]
+                split = end - change["start"]
+                revised_start = change["start"] + shifts[index]
+                before, after = change["before"], change["after"]
+                # An unchanged side anchors the boundary in a wider edit.
+                if after.endswith(before[split:]):
+                    earliest = edge = revised_start + len(after) - len(before[split:])
+                    crosses_end = False
+                elif after.startswith(before[:split]):
+                    earliest = edge = revised_start + split
+                    crosses_end = False
+            while earliest > revised_opener and text[earliest - 1:earliest] in (" ", "\t", "\r", "\n"):
+                earliest -= 1
+            joined_prose = (revised_note is not None and note.has_blank_after
+                            and revised_note.followed_by_prose and not revised_note.has_blank_after)
+            if revised_note is None or crosses_end or joined_prose or not earliest <= revised_note.end <= edge:
+                out.update(valid=False, resolved_patches=[], issues=[
+                    {"code": "markdown_footnote_structure", "start": opener, "end": end},
+                ])
+                return out
+        for (start, end), row in markdown_structure.table_rows.items():
             prefix = insertions.get(start, "").rsplit("\n", 1)[-1]
             revised_start = start + shifts[bisect_right(ends, start)] - len(prefix)
             revised_end = end + shifts[bisect_right(ends, end)]
-            if revised_structure.table_rows.get((revised_start, revised_end)) != columns:
+            preserved = row._replace(pipes=tuple(at + shifts[bisect_right(ends, at)] for at in row.pipes))
+            if revised_structure.table_rows.get((revised_start, revised_end)) != preserved:
                 out.update(valid=False, resolved_patches=[], issues=[
                     {"code": "markdown_table_structure", "start": start, "end": end},
                 ])
                 return out
-        revised_breaks = set(revised_structure.hard_breaks)
+        revised_breaks = {end: start for start, end in revised_structure.hard_breaks}
+        broken_breaks = []
         for start, end in markdown_structure.hard_breaks:
             shift = shifts[bisect_right(ends, start)]
-            if (start + shift, end + shift) not in revised_breaks:
-                out.update(valid=False, resolved_patches=[], issues=[
-                    {"code": "markdown_hard_break_structure", "start": start, "end": end},
-                ])
-                return out
+            revised_end = end + shift
+            if revised_breaks.get(revised_end, revised_end) > start + shift:
+                broken_breaks.append({"code": "markdown_hard_break_structure", "start": start, "end": end})
+        if broken_breaks:
+            out.update(valid=False, resolved_patches=[], issues=broken_breaks)
+            return out
     out.update(applied_patch_ids=[r["patch_id"] for r in ordered], reconstructed_revision=revision_of(text), revised_text=text)
     return out
+
+
+def validated_automatic_ids(
+    text: str, proposals: list[dict[str, Any]], protected: list[dict[str, Any]],
+    structure: MarkdownStructure, rule_ids: set[str],
+) -> set[str]:
+    if not proposals:
+        return set()
+    result = validate(text, proposals, protected, rule_ids, len(text) * 2, markdown_structure=structure)
+    if result["valid"]:
+        return set(result["applied_patch_ids"])
+    issues = result["issues"]
+    if not all(issue["code"] == "markdown_hard_break_structure" for issue in issues):
+        return set()
+
+    # Keep edits on unrelated lines. Both lines of a lost break can affect
+    # whether Markdown still reads it as part of a paragraph.
+    starts = [text.rfind("\n", 0, issue["start"]) + 1 for issue in issues]
+    stops = [text.find("\n", issue["end"]) for issue in issues]
+    stops = [stop if stop != -1 else len(text) for stop in stops]
+    remaining = []
+    for proposal in proposals:
+        first = bisect_left(stops, proposal["start"])
+        if first == len(starts) or starts[first] > proposal["end"]:
+            remaining.append(proposal)
+    if not remaining:
+        return set()
+    result = validate(text, remaining, protected, rule_ids, len(text) * 2, markdown_structure=structure)
+    return set(result["applied_patch_ids"])

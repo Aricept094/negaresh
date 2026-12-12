@@ -173,16 +173,19 @@ def get_rule(args: GetRuleInput) -> dict[str, Any]:
 def get_profile(args: GetProfileInput) -> dict[str, Any]:
     corpus = load()
     if args.profile_id is None:
+        counts = corpus.rule_counts()
+        reviewed = counts["rule_status_counts"]["reviewed"]
         data = {
             "variety": "Iranian standard Persian (fa-IR)",
             "profiles": [{"id": p["id"], "title_fa": p["title_fa"]} for p in corpus.profiles.values()],
             "formality_values": ["formal", "neutral", "informal", "unspecified"],
             "edit_levels": ["proofreading", "copyediting", "naturalizing", "substantive"],
             "rule_count": len(corpus.rules),
+            **counts,
             "mechanics_version": mechanics.MECHANICS_VERSION,
             "categories": sorted({r["category"] for r in corpus.rules.values()}),
             "limits": {"max_text_code_points": MAX_TEXT, "search_limit": 8, "held_texts": patches.MAX_HELD_TEXTS if patches.HOLD_ENABLED.get() else 0},
-            "review_status": "Reviewed by a human editor.",
+            "review_status": f"{reviewed} of {len(corpus.rules)} rules are marked reviewed.",
             "sources": list(corpus.sources.values()),
         }
         return envelope("ok", data)
@@ -190,7 +193,7 @@ def get_profile(args: GetProfileInput) -> dict[str, Any]:
 
 
 def check_mechanics(
-    args: CheckMechanicsInput, *, advisory_findings: list[dict[str, Any]] | None = None,
+    args: CheckMechanicsInput, *, precomputed_findings: list[dict[str, Any]] | None = None,
     detected_spans: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     spans, issues = patches.resolve_spans(args.text, [s.model_dump() for s in args.protected_spans])
@@ -200,7 +203,7 @@ def check_mechanics(
                                "retryable": True, "suggested_action": "Fix the span locator or give exact offsets."})
     profile = args.context.profile_id if args.context else None
     data = mechanics.check(args.text, profile_id=profile, protected_spans=spans,
-                           advisory_findings=advisory_findings, detected_spans=detected_spans)
+                           precomputed_findings=precomputed_findings, detected_spans=detected_spans)
     patches.hold(data["text_revision"], args.text, spans)
     return envelope("ok", data, truncated=data["findings_omitted"] > 0 or data["auto_patch_set_omitted"] > 0)
 
@@ -253,7 +256,7 @@ TOOLS: dict[str, tuple[type[BaseModel], Any, str]] = {
                  "Get one full rule by ID (for example ORT-002), with all examples, exceptions and source details. "
                  "Use after search_rules or when a finding cites a rule ID."),
     "get_profile": (GetProfileInput, get_profile,
-                    "Without arguments: list writing profiles, corpus scope, limits and review status. With profile_id: "
+                    "Without arguments: list writing profiles, limits, and rule counts by review status and evidence class. With profile_id: "
                     "conventions and preservation policy for that kind of text. Call once at the start of an editing task."),
     "check_mechanics": (CheckMechanicsInput, check_mechanics,
                         "Run deterministic checks (M01-M16) on Persian text: Arabic letters and letters of other languages, presentation forms "

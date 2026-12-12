@@ -373,6 +373,11 @@ def test_numeric_separator_advice_uses_the_entire_value(number, preferred):
     "شناسهٔ آزمون ۱۲.۵ در جدول آمده است.",
     "شمارۀ سفارش: ۱۲.۵ ثبت شد.",
     "شماره‌ی سفارش: ۱۲.۵ ثبت شد.",
+    "شمارهٔ سری ساخت ۰١.۲۵ روی جعبه است.",
+    "شماره درخواست ۱٢.۳۴ ثبت شد.",
+    "Build ٢٫٥-rc١ را نصب کنید.",
+    "نسخهٔ ٠٢\u200e.\u200e٥ را باز کنید.",
+    "مقدار x-٥ را در فرمول جای‌گذاری کنید.",
     "كد: -۱۲.۵ در گزارش آمده است.",
     "رقم ۱٬۲۳۴٫۵۶ ثبت شد.",
 ])
@@ -590,6 +595,9 @@ def test_trailing_spaces_that_encode_a_markdown_line_break_survive(line_end, spa
     "نتیجهٔ ۶ % ((۳ + ۲)) برابر ۱ است.",
     "در فرمول نتیجه = ۱۵ % denominator است.",
     "در فرمول نتیجه = ۱۵ % (n + ۱) است.",
+    "در رابطهٔ ۱۵ % تعداد = باقیمانده، مقدار سمت راست را بنویسید.",
+    "نتیجه = ۱۵ % (تعداد + ۱) است.",
+    "باقی‌ماندهٔ ۱۵ % شمارنده را حساب کنید.",
     "در عبارت ۱۵ % β علامت عملگر است.",
     "باقی‌ماندهٔ ۱۵ % divisor را حساب کنید.",
     "در رابطهٔ ۱۵ % divisor = y، پاسخ را بنویسید.",
@@ -599,6 +607,15 @@ def test_trailing_spaces_that_encode_a_markdown_line_break_survive(line_end, spa
 ])
 def test_numeric_typography_does_not_reinterpret_arithmetic_operators(text):
     assert not [f for f in _check(text)["findings"] if f["check"] == "M03"]
+
+
+def test_persian_percent_spacing_preserves_the_equation_and_fixes_prose():
+    text = "در معادله، مقدار = ۱۵  ٪ شمارنده است. (افزایش ۱۵  ٪ درآمد ثبت شد.)"
+    findings = [f for f in _check(text)["findings"] if f["check"] in {"M03", "M04", "M06"}]
+    assert len(findings) == 1
+    finding = findings[0]
+    assert finding["start"] == text.rindex("  ٪")
+    assert (finding["check"], finding["text"], finding["candidate_patch"]["after"]) == ("M04", "  ", "")
 
 
 def test_standalone_minus_and_percent_still_receive_advice():
@@ -613,6 +630,8 @@ def test_standalone_minus_and_percent_still_receive_advice():
     ("در بررسی افزایش ۱۵% CI گزارش شد.", "%"),
     ("رشد ۱۵\u00a0% بود.", "\u00a0%"),
     ("رشد ۱۵\u202f% بود.", "\u202f%"),
+    ("رشد ۱۵ % درآمد (خالص) ثبت شد.", " %"),
+    ("(رشد ۱۵ % درآمد) ثبت شد.", " %"),
 ])
 def test_percentage_advice_keeps_prose_percentages_editable(text, original):
     found = [f for f in _check(text)["findings"] if f["check"] == "M03"]

@@ -339,6 +339,69 @@ def test_adaptation_provenance_stays_distinct_from_review_of_a_declared_translat
     assert env["data"]["results"][0]["id"] == target
 
 
+@pytest.mark.parametrize("target,limit,question", [
+    ("INT-016", 2, "اگر یک پانوشت هم توضیح مؤلف را دارد و هم توضیح ویراستار را، انتساب هر بخش را چطور روشن کنم؟"),
+    ("INT-016", 3, "پانویس ترجمه یک بند بیشتر از اصل دارد. می‌شود آن بند را به نام مترجم زد؟"),
+    ("TRM-005", 1, "نشانهٔ پانویسِ مربوط به همهٔ جمله را پیش از علامت پایان بگذارم؟"),
+])
+def test_footnote_attribution_and_marker_placement_are_discoverable(target, limit, question):
+    env, error = api.call("search_rules", {"query": question, "limit": limit})
+    assert not error
+    result = next(row for row in env["data"]["results"] if row["id"] == target)
+    if target == "INT-016":
+        assert result["status"] == "draft"
+
+
+@pytest.mark.parametrize("target,limit,question", [
+    ("DSC-012", 2, "تعریف عملیاتی عضو فعال فقط برای گزارش ماست. چگونه این محدوده را در خلاصه روشن کنم؟"),
+    ("DSC-012", 2, "نویسنده از دید خودش یک مفهوم را تعریف کرده است. در بازگویی، این تعریف را به چه کسی نسبت بدهم؟"),
+    ("DSC-005", 1, "چطور تعریف جامع و مانع بنویسم که نمونه‌های نامربوط را هم شامل نشود؟"),
+])
+def test_search_distinguishes_definition_scope_from_coverage(target, limit, question):
+    env, error = api.call("search_rules", {
+        "query": question, "limit": limit, "context": {"profile_id": "academic"},
+    })
+    assert not error
+    result = next(row for row in env["data"]["results"] if row["id"] == target)
+    if target == "DSC-012":
+        assert result["status"] == "draft"
+        assert result["action"] == "flag"
+
+
+@pytest.mark.parametrize("target,limit,query", [
+    ("INT-017", 2, "در متن تعداد ۴۳ نفر آمده و جدول برای همان گروه ۳۴ نفر دارد. پیش از اصلاح کدام ردیف را بررسی کنم؟"),
+    ("INT-017", 2, "متن نرخ را با کل نمونه سنجیده اما درصد جدول بر اساس پاسخ‌های معتبر است. چطور اختلاف را گزارش کنم؟"),
+    ("TRM-008", 1, "واحد پول را در هر خانهٔ جدول بیاورم یا در سرستون؟"),
+    ("INT-014", 1, "محل ارجاع به شکل و جدول معلوم است، ولی فایل پیوست را نفرستاده‌اند. کار را چگونه گزارش کنم؟"),
+])
+def test_search_distinguishes_table_number_discrepancies_from_layout_and_missing_files(target, limit, query):
+    env, error = api.call("search_rules", {"query": query, "limit": limit})
+    assert not error
+    result = next(row for row in env["data"]["results"] if row["id"] == target)
+    if target == "INT-017":
+        assert result["status"] == "draft" and result["action"] == "flag"
+
+
+@pytest.mark.parametrize("query,has_context", [
+    ("برای این تحلیل حد نصاب جداگانه‌ای تعیین کردیم. آن را چطور در خلاصه بنویسیم؟", True),
+    ("در همین طرح هر دستگاه با دست‌کم دو خاموشی را دستگاه پرخطا در نظر گرفتیم. این را چطور گزارش کنیم؟", True),
+    ("در گزارش خودمان به کسی که چهار مراجعه داشته «عضو پیگیر» می‌گوییم. در چکیده چه توضیحی بدهیم؟", True),
+    ("In our survey, we chose a threshold for frequent responses. How should we phrase it?", True),
+    ("برای این بررسی «حد نصاب» را پنج مورد گذاشتیم. در چکیده چگونه بنویسم؟", True),
+    ("در این مطالعه از حد نصاب گذشتیم. چطور نتیجه را در خلاصه بنویسیم؟", False),
+    ("برای مطالعهٔ خودمان نقطهٔ برش را چطور تعیین کنیم؟", False),
+    ("برای چکیده عبارت «در همین طرح حد نصاب سه مورد تعیین کردیم» را عیناً نقل کنم؟", False),
+    ("در گزارش خودمان شرکت‌کنندگان بیشتری از محدودهٔ سنی ۳۰ سال انتخاب شدند. چطور گزارش کنیم؟", False),
+    ("In our study, the outcome exceeded the threshold. How should we report this result?", False),
+    ("در این طرح تعیین کردیم که آستانهٔ دستگاه تغییر کرده است. چطور یافته را گزارش کنیم؟", False),
+])
+def test_search_identifies_implicit_local_definitions_without_boosting_threshold_mentions(query, has_context):
+    env, error = api.call("search_rules", {"query": query, "limit": 4})
+    assert not error
+    hits = [(row["id"], row["match_rationale"]) for row in env["data"]["results"]]
+    assert (("DSC-012", "definition_scope") in hits) == has_context, hits
+
+
 @pytest.mark.parametrize("query,expected", [
     ("قاعدهٔ GRM-044 دربارهٔ «تا» چه می‌گوید؟", ["GRM-044"]),
     ("شرح «ort‑۰۰۳» را بدهید.", ["ORT-003"]),
@@ -436,6 +499,7 @@ def test_punctuation_inside_a_quoted_sentence_is_not_a_symbol_lookup():
     ("املای درست اختاپوث چیست؟", "اختاپوث", "اختاپوس", "samiee-1386"),
     ("«انقوزه» یا «انغوزه»؟", "انقوزه", "انغوزه", "samiee-1386"),
     ("غلتیدن", "غلطیدن", "غلتیدن", "dastur-khat-1401"),
+    ("در املای «غلطيدن» تردید دارم.", "غلطیدن", "غلتیدن", "dastur-khat-1401"),
 ])
 def test_spelling_search_uses_both_directions_of_source_tables(query, variant, listed, source):
     env, error = api.call("search_rules", {"query": query, "context_text": "نامه   رسید.", "limit": 1})
@@ -450,11 +514,12 @@ def test_spelling_search_keeps_accepted_uses_and_source_disagreements():
     result = accepted["data"]["results"][0]
     assert result["id"] == "ORT-045"
     assert "پذیرفته" in result["spelling_entries"][0]["accepted_use"]
-    disagreement, _ = api.call("search_rules", {"query": "تاس‌کباب", "limit": 1})
-    result = disagreement["data"]["results"][0]
-    assert result["id"] == "ORT-042"
-    assert result["spelling_entries"][0]["listed_forms"] == ["طاس‌کباب"]
-    assert "سمیعی" in result["spelling_entries"][0]["source_note"]
+    for query in ("تاس‌کباب", "املای درست «طاس‌كباب» چیست؟"):
+        disagreement, _ = api.call("search_rules", {"query": query, "limit": 1})
+        result = disagreement["data"]["results"][0]
+        assert result["id"] == "ORT-042"
+        assert result["spelling_entries"][0]["listed_forms"] == ["طاس‌کباب"]
+        assert "سمیعی" in result["spelling_entries"][0]["source_note"]
 
 
 @pytest.mark.parametrize("variant,listed,page", [("تارم", "طارم", "۲۲۸"), ("تاس", "طاس", "۲۲۲")])
@@ -474,8 +539,35 @@ def test_source_disagreements_are_discoverable_without_a_replacement(variant, li
     assert advice[0]["action"] == "flag" and advice[0]["candidate_patch"] is None
 
 
-def test_prose_about_a_listed_word_does_not_raise_spelling_guidance_without_a_spelling_question():
-    env, error = api.call("search_rules", {"query": "فرق معنایی «اختاپوث» با ماهی چیست؟", "limit": 8})
+@pytest.mark.parametrize("query,rule,variant,listed,note", [
+    ("در نام این جانور «اختاپوث» یا «اختاپوس» را بنویسیم؟", "ORT-042", "اختاپوث", "اختاپوس", None),
+    ("در این فصل غلطیدن یا غلتیدن را به کار ببرم؟", "ORT-042", "غلطیدن", "غلتیدن", None),
+    ("کدام‌یک درست است، «طارم» يا «تارم»؟", "ORT-042", "تارم", "طارم", "source_note"),
+    ("برای این نام کدام درست است، “طوالش” یا “توالش”؟", "ORT-045", "توالش", "طوالش", "accepted_use"),
+    ("در متن پزشکی شرائین یا شرايين بنویسم؟", "ORT-042", "شرائین", "شرایین", None),
+])
+def test_spelling_search_resolves_two_listed_forms_in_a_question(query, rule, variant, listed, note):
+    env, error = api.call("search_rules", {"query": query, "limit": 1})
+    assert not error
+    result = env["data"]["results"][0]
+    assert (result["id"], result["match_rationale"]) == (rule, "spelling_variant")
+    entry, = result["spelling_entries"]
+    assert entry["variant"] == variant and entry["listed_forms"] == [listed]
+    if note:
+        assert entry[note]
+
+
+@pytest.mark.parametrize("query", [
+    "فرق معنایی «اختاپوث» با ماهی چیست؟",
+    "در عبارت «تاس» یا «طاس» به چه معنی آمده است؟",
+    "در چاپ قدیم «انغوزه» یا «انقوزه» آمده است؟",
+    "در این جمله «تاس» یا «غلتیدن» را بنویسم؟",
+    "اگر «انغوزه» یا «انغوزه» را بنویسیم چه می‌شود؟",
+    "برای این خوراک «اذوقه» یا «ازوقه» بنویسم؟",
+    "گوینده گفت «کدام درست است» و بعد گفت «تارم» یا «طارم».",
+])
+def test_prose_about_a_listed_word_does_not_raise_spelling_guidance_without_a_spelling_question(query):
+    env, error = api.call("search_rules", {"query": query, "limit": 8})
     assert not error
     assert all("spelling_entries" not in r for r in env["data"]["results"])
 

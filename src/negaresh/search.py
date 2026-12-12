@@ -4,8 +4,10 @@ closed-class affix variants."""
 from __future__ import annotations
 
 import re
+import unicodedata
 from collections import Counter
 from functools import lru_cache
+from itertools import pairwise
 from math import log1p
 from typing import Any
 
@@ -20,8 +22,16 @@ _QUOTED_TEXT = re.compile("|".join(
     for opener, closer in _SYMBOL_QUOTES.items()
 ))
 _SPELLING_WORD = re.compile(rf"[{LETTER_CLASS}{ZWNJ}{DIACRITICS}]+")
-_SPELLING_CUE = re.compile(r"(?<!\w)(?:املا(?:یی?)?|املاء|درست[ -]+نویسی)(?!\w)")
+_SPELLING_LETTERS = str.maketrans("يك", "یک")
+_SPELLING_CUE = re.compile(r"(?<!\w)(?:املا(?:یی?)?|املاء|درست[ \u200c-]+نویسی)(?!\w)")
 _SPELLING_ALTERNATIVES = re.compile(r"\s+(?:یا|or)\s+", re.IGNORECASE)
+_SPELLING_MENTION = re.compile(rf"{_QUOTED_TEXT.pattern}|{_SPELLING_WORD.pattern}")
+_SPELLING_CONNECTOR = re.compile(r"[ \t،,]*(?:یا|و|or|and)[ \t،,]*")
+_SPELLING_CHOICE = re.compile(
+    r"(?<!\w)(?:کدام(?:[ \u200c]+یک)?\s+(?:درست|صحیح)"
+    r"|(?:صورت|شکل)\s+(?:درست|صحیح)"
+    r"|بنویس(?:م|یم|ید|ند)|به[ \u200c]*کار\s+ببر(?:م|یم|ید|ند))(?!\w)"
+)
 _REFERENCE_LIST = re.compile(
     r"(?<!\w)(?:کتاب[ \u200c]*شناسی|منابع|ماخذ|مراجع|مدخل(?:ی|ها)?|bibliography|references|reference list)(?!\w)"
 )
@@ -38,10 +48,42 @@ _PUBLICATION_YEAR = re.compile(r"(?<!\d)(?:1[234]\d{2}|19\d{2}|20\d{2})(?!\d)")
 _YEAR_CUE = re.compile(r"(?<!\w)(?:سال|تاریخ|years?)(?!\w)")
 _IN_TEXT_CUE = re.compile(r"(?<!\w)(?:متن|in-text)(?!\w)")
 
+_DEFINITION_SETTING = r"(?:پژوهش|مطالعه|بررسی|پیمایش|گزارش|پروژه|طرح|ازمایش|تحلیل)"
+_QUOTED_LABEL = "\uffff"
+_LOCAL_DEFINITION_SCOPE = re.compile(
+    rf"(?<!\w)(?:(?:این|همین)\s+{_DEFINITION_SETTING}|{_DEFINITION_SETTING}\s+(?:ما|خودمان)"
+    r"|(?:in|for)\s+(?:this|our)\s+(?:study|report|survey|analysis|project))(?!\w)"
+)
+_DEFINITION_REPORTING = re.compile(
+    r"(?<!\w)(?:(?:در|برای)\s+(?:چکیده|خلاصه|جمع[ \u200c]*بندی|بخش\s+(?:یافته|نتایج)\w*)"
+    r"|بنویس(?:م|یم|ید|ند)|(?:بیان|گزارش|ذکر|توضیح)(?:ش)?\s+(?:کن\w*|بد\w*)"
+    r"|in\s+(?:the|our)\s+(?:abstract|summary|results)"
+    r"|(?:how|should|can)\b[^.!?;]{0,40}\b(?:state|phrase|word|describe|report|write))(?!\w)"
+)
+_DEFINITION_CUTOFF = re.compile(
+    r"(?<!\w)(?:استانه(?:[ \u200c]+ای)?|نقطه\s+برش|حد[ \u200c]*نصاب|cut[ -]?off|threshold)(?!\w)"
+)
+_COMPLETED_CRITERION = re.compile(
+    r"(?<!\w)(?:(?:گذاشت|گرفت|برگزید)(?:م|یم|ند|ه[ \u200c]*(?:ام|ایم|اند))"
+    r"|(?:تعیین|وضع|انتخاب)\s+(?:کرد(?:م|یم|ند|ه[ \u200c]*(?:ام|ایم|اند))|شد(?:ه(?:\s+است)?)?)"
+    r"|(?:we|i)\s+(?:set|chose|adopted|used))(?!\w)(?!\s+که\b)"
+)
+_DEFINITION_CLASSIFICATION = re.compile(
+    r"(?<!\w)(?:(?:حساب|تلقی)\s+می[ \u200c]*کن(?:م|یم|ند)|به\s+شمار\s+می[ \u200c]*اور(?:م|یم|ند)"
+    r"|در\s+نظر\s+گرفت(?:م|یم|ند)"
+    rf"|می[ \u200c]*نام(?:م|یم|ند)|{_QUOTED_LABEL}\s+می[ \u200c]*(?:گوی|خوان)(?:م|یم|ند)"
+    r"|(?:count|treat|classify)\s+[^.!?;]{1,60}\bas)(?!\w)"
+)
+
 # A number changes freely in expressions such as «دو تا کتاب». Keep ranges
 # like «دو تا پنج» separate so they do not earn a counter-expression match.
 _CARDINAL = r"(?:[0-9]+|یک|دو|سه|چهار|پنج|شش|هفت|هشت|نه|ده|یازده|دوازده|سیزده|چهارده|پانزده|شانزده|هفده|هجده|نوزده|بیست|سی|چهل|پنجاه|شصت|هفتاد|هشتاد|نود|صد|هزار)"
 _COUNT_EXPRESSION = re.compile(rf"(?<!\w){_CARDINAL}[ \u200c]*تا(?!\w)(?![ \u200c]+{_CARDINAL}(?!\w))")
+_DEFINITION_CRITERION = re.compile(
+    rf"(?<!\w)(?:{_CARDINAL}|(?:کسی|افرادی|عضوی|مواردی)\s+که|حداقل|حداکثر"
+    r"|دست[ \u200c]*کم|بیش(?:تر)?\s+از|کمتر\s+از|at\s+least|more\s+than|less\s+than)(?!\w)"
+)
+_CLAUSE_BREAK = re.compile(r"[.!?؟؛;\r\n]+")
 
 # Some questions illustrate a relation without naming it. Require both the
 # construction and a question about the inference before boosting its rule.
@@ -86,6 +128,23 @@ def _reference_mismatch_question(query: str) -> bool:
                  and len(set(_PUBLICATION_YEAR.findall(query))) > 1))
 
 
+def _local_definition_question(query: str) -> bool:
+    # Keep a quoted cutoff term, or mark the position of a quoted category.
+    # A quoted passage cannot supply the scope or reporting intent.
+    def quoted_term(match: re.Match[str]) -> str:
+        term = match[0][1:-1].strip()
+        return term if _DEFINITION_CUTOFF.fullmatch(term) else _QUOTED_LABEL
+
+    prose = _QUOTED_TEXT.sub(quoted_term, query)
+    if not (_LOCAL_DEFINITION_SCOPE.search(prose) and _DEFINITION_REPORTING.search(prose)):
+        return False
+    return any(
+        (_DEFINITION_CUTOFF.search(clause) and _COMPLETED_CRITERION.search(clause))
+        or (_DEFINITION_CLASSIFICATION.search(clause) and _DEFINITION_CRITERION.search(clause))
+        for clause in _CLAUSE_BREAK.split(prose)
+    )
+
+
 def _examples_text(rule: dict[str, Any]) -> str:
     parts: list[str] = []
     for ex in rule.get("examples", []):
@@ -118,16 +177,29 @@ def _spelling_index(corpus: Corpus) -> dict[str, dict[str, list[dict[str, Any]]]
 
 
 def _spelling_matches(written: str, forms: dict[str, list[dict[str, Any]]]) -> list[dict[str, Any]]:
-    query = written.rstrip("؟?").strip()
+    # Keep real spelling distinctions such as ئ/ی and آ/ا in the lookup key.
+    query = unicodedata.normalize("NFC", written).translate(_SPELLING_LETTERS).rstrip("؟?").strip()
     quoted = query.strip("«»“”\"`")
     if quoted in forms:
         return forms[quoted]
     alternatives = _SPELLING_ALTERNATIVES.split(quoted)
     if len(alternatives) == 2:
         left, right = (form.strip("«»“”\"`") for form in alternatives)
-        if matches := [entry for entry in forms.get(left, []) if entry in forms.get(right, [])]:
+        if left != right and (matches := [entry for entry in forms.get(left, []) if entry in forms.get(right, [])]):
             return matches
-    if not _SPELLING_CUE.search(query):
+    surrounding = fold(_QUOTED_TEXT.sub(" ", query))
+    if _SPELLING_CHOICE.search(surrounding):
+        mentions = (
+            (mention, spelling) for mention in _SPELLING_MENTION.finditer(query)
+            if (spelling := mention[0].strip("«»“”\"`").strip()) in forms
+        )
+        matches = []
+        for (left, first), (right, second) in pairwise(mentions):
+            if first != second and _SPELLING_CONNECTOR.fullmatch(fold(query[left.end():right.start()])):
+                matches.extend(entry for entry in forms[first] if entry in forms[second] and entry not in matches)
+        if matches:
+            return matches
+    if not _SPELLING_CUE.search(surrounding):
         return []
     matches = []
     for word in dict.fromkeys(_SPELLING_WORD.findall(query)):
@@ -293,6 +365,7 @@ def _rank_rules(
         rid for rid, pattern in (("GRM-051", _PREREQUISITE_QUESTION), ("DSC-009", _ANALOGY_QUESTION))
         if pattern.search(q_fold)
     }
+    local_definition = _local_definition_question(q_fold)
     reference_mismatch = _reference_mismatch_question(q_fold)
     q_tokens = [stem_variants(t) for t in dict.fromkeys(search_tokens(query)) if t not in _STOP]
     if not literal:
@@ -322,6 +395,8 @@ def _rank_rules(
             exact, score, rationale = 1, 20.0, "spelling_variant"
         elif reference_mismatch and rid == "TRM-014":
             exact, score, rationale = 1, 20.0, "reference_mismatch"
+        elif local_definition and rid == "DSC-012":
+            score, rationale = 20.0, "definition_scope"
         elif q_fold and len(q_fold) >= 3 and (
             query_phrase.strip() and (
                 any(query_phrase in a or (" " in a.strip() and a in query_phrase)

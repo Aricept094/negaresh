@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.10
+
+- Add three draft rules covering authorship of translated footnotes, the scope and attribution of definitions, and agreement between tables and prose. The corpus now contains 193 reviewed rules and 11 drafts.
+- Improve spelling searches and expose rule review status in structured results.
+- Check automatic edits in the context of the whole document. Preserve mathematical expressions, document identifiers and the initial UTF-8 byte order mark.
+- Reject Markdown edits that move table boundaries, change footnote scope, switch links and images or alter code fences.
+
 ## 0.4.9
 
 - Expand the corpus to 201 rules, with 193 reviewed rules and eight drafts. The two new drafts cover attribution of direct adaptations and matching in-text citations to bibliography entries.

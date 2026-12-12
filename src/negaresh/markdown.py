@@ -17,7 +17,7 @@ _FIRST_MAPPING_KEY = re.compile(
     r"""(?:[ \t]*(?:\#[^\r\n]*)?\r?\n)*(?:[^\W\d][\w.-]*|"[^"\r\n]+"|'[^'\r\n]+'):[ \t\r\n]"""
 )
 
-_BRACKETS = re.compile(r"\\[^\r\n]|[\[\]]")
+_BRACKETS = re.compile(r"\\[^\r\n]|!\[|[\[\]]")
 _BLANK = re.compile(r"\n[ \t\r]*\n")
 _REF_LABEL = r"(?:\\.|[^\[\]\\\r\n])*"
 _LABEL_SPACE = re.compile(r"[ \t\r\n]+")
@@ -73,6 +73,7 @@ _BLOCK_START = re.compile(
 _TABLE_BLOCK = re.compile(r"^(?: {4}|\t)|" + _BLOCK_START.pattern)
 _ATX_START = re.compile(r" {0,3}#{1,6}(?:[ \t]|$)")
 _SETEXT_LINE = re.compile(r" {0,3}(?:=+|-+)[ \t]*(?=\r?$)", re.M)
+_FENCE_START = re.compile(r" {0,3}(?:`{3,}|~{3,})")
 _HARD_BREAK = re.compile(r"(?:(?<![ \t]) {2,}|(?<!\\)(?P<slashes>\\+))(?P<newline>\r?\n)(?=[ \t]*[^ \t\r\n])")
 
 # A fence can be the first block in a list item, on the marker's own line.
@@ -82,8 +83,8 @@ LIST_FENCE_OPENER = (
 )
 
 
-def list_fence_end(text: str, opening_end: int, indent: int, marker: str) -> int:
-    """Find the closing fence or the point where the list item's content ends."""
+def list_fence_end(text: str, opening_end: int, indent: int, marker: str) -> tuple[int, int | None]:
+    """Return the block end and the end of the closing marker, if present."""
     pos = opening_end + 1
     while pos < len(text):
         newline = text.find("\n", pos)
@@ -94,11 +95,11 @@ def list_fence_end(text: str, opening_end: int, indent: int, marker: str) -> int
         body = body.rstrip(" \t\r")
         if body:
             if margin < indent:
-                return pos - 1  # keep the newline outside the protected range
+                return pos - 1, None  # keep the newline outside the protected range
             if margin <= indent + 3 and len(body) >= len(marker) and not body.strip(marker[0]):
-                return end
+                return end, pos + len(line.rstrip(" \t\r"))
         pos = end + 1
-    return len(text)
+    return len(text), None
 
 
 def footnote_body(text: str, start: int) -> tuple[str, list[int], list[int], int]:
@@ -236,26 +237,56 @@ class LinkRegion(NamedTuple):
     start: int
     end: int
     reference_target: tuple[str, str | None] | None = None
+    is_image: bool = False
+
+
+class FootnoteRegion(NamedTuple):
+    end: int
+    has_blank_after: bool
+    followed_by_prose: bool
+
+
+class CodeFence(NamedTuple):
+    end: int
+    indent: int
+
+
+class TableRow(NamedTuple):
+    pipes: tuple[int, ...]
+    leading_pipe: bool
+    trailing_pipe: bool
+
+    @property
+    def width(self) -> int:
+        return len(self.pipes) + 1 - int(self.leading_pipe) - int(self.trailing_pipe)
+
+
+def footnote_region(text: str, marker_end: int, following: int) -> FootnoteRegion:
+    end = marker_end + len(text[marker_end:following].rstrip(" \t\r\n"))
+    line_end = text.find("\n", following)
+    line = text[following:line_end if line_end != -1 else len(text)].rstrip("\r")
+    followed_by_prose = bool(line and not (
+        _BLOCK_START.match(line) or _FENCE_START.match(line) or _FOOTNOTE.match(line) or _REFERENCE.match(line)
+    ))
+    return FootnoteRegion(end, text.count("\n", end, following) > 1, followed_by_prose)
 
 
 class MarkdownStructure(NamedTuple):
     links: list[LinkRegion]
     heading_targets: dict[str, int]
     footnote_counts: dict[str, int]
-    table_rows: dict[tuple[int, int], int]
+    footnotes: dict[int, FootnoteRegion]
+    code_fences: dict[int, CodeFence]
+    table_rows: dict[tuple[int, int], TableRow]
     hard_breaks: list[tuple[int, int]]
 
 
-def _table_width(row: str, pipes: tuple[int, ...]) -> int:
-    leading_pipe = pipes[0] == len(row) - len(row.lstrip(" \t"))
-    trailing_pipe = pipes[-1] == len(row.rstrip(" \t")) - 1
-    return len(pipes) + 1 - int(leading_pipe) - int(trailing_pipe)
-
-
-def markdown_tables(text: str, literals: list[tuple[int, int]]) -> tuple[list[tuple[int, int]], dict[tuple[int, int], int]]:
+def markdown_tables(
+    text: str, literals: list[tuple[int, int]],
+) -> tuple[list[tuple[int, int]], dict[tuple[int, int], TableRow]]:
     """Locate delimiter rows and column boundaries in ordinary pipe tables."""
     spans: list[tuple[int, int]] = []
-    rows: dict[tuple[int, int], int] = {}
+    rows: dict[tuple[int, int], TableRow] = {}
     if "|" not in text:
         return spans, rows
 
@@ -273,24 +304,32 @@ def markdown_tables(text: str, literals: list[tuple[int, int]]) -> tuple[list[tu
             continue
 
         pipes = tuple(pipe.start() for pipe in _TABLE_PIPE.finditer(row) if pipe[0] == "|")
+        if not pipes and not in_table:
+            header = None
+            continue
+        layout = TableRow(
+            tuple(start + at for at in pipes),
+            bool(pipes) and pipes[0] == len(row) - len(row.lstrip(" \t")),
+            bool(pipes) and pipes[-1] == len(row.rstrip(" \t")) - 1,
+        )
         if in_table:
-            rows[start, end] = len(pipes)
-            spans.extend((start + at, start + at + 1) for at in pipes)
+            rows[start, end] = layout
+            spans.extend((at, at + 1) for at in layout.pipes)
             continue
         if header and pipes and _TABLE_ALIGNMENT.fullmatch(row.strip(" \t").removeprefix("|").removesuffix("|")):
-            h_start, h_end, h_row, h_pipes = header
-            if _table_width(h_row, h_pipes) == _table_width(row, pipes):
-                spans.extend((h_start + at, h_start + at + 1) for at in h_pipes)
+            h_start, h_end, h_layout = header
+            if h_layout.width == layout.width:
+                spans.extend((at, at + 1) for at in h_layout.pipes)
                 spans.append((start, end))
-                rows[h_start, h_end] = len(h_pipes)
-                rows[start, end] = len(pipes)
+                rows[h_start, h_end] = h_layout
+                rows[start, end] = layout
                 in_table = True
-        header = (start, end, row, pipes) if pipes else None
+        header = (start, end, layout) if pipes else None
     return spans, rows
 
 
 def markdown_hard_breaks(
-    text: str, literals: list[tuple[int, int]], table_rows: dict[tuple[int, int], int],
+    text: str, literals: list[tuple[int, int]], table_rows: dict[tuple[int, int], TableRow],
 ) -> list[tuple[int, int]]:
     """Find explicit breaks inside ordinary Markdown prose lines."""
     literal_ends = [end for _, end in literals]
@@ -351,10 +390,11 @@ def protected_links(
     references = {label for _, _, label in definitions}
     spans = [LinkRegion(text.index("[", start, end), start, end) for start, end, _ in definitions]
     definition_ends = [end for _, end, _ in definitions]
-    opening: list[int] = []
+    opening: list[tuple[int, bool]] = []
     skip_until = previous = 0
     for token in _BRACKETS.finditer(text):
-        at = token.start()
+        image_opener = token[0] == "!["
+        at = token.start() + int(image_opener)
         if opening and _BLANK.search(text, previous, at):
             opening.clear()
         previous = at
@@ -365,15 +405,15 @@ def protected_links(
             opening.clear()
             skip_until = definitions[definition][1]
             continue
-        if token[0] == "[":
-            opening.append(at)
+        if token[0] == "[" or image_opener:
+            opening.append((at, image_opener and not in_literal(at - 1)))
         elif token[0] == "]" and opening:
-            left = opening.pop()
+            left, is_image = opening.pop()
             right = token.end()
             if text[right:right + 1] == "(":
                 end = _inline_end(text, right)
                 if end is not None:
-                    spans.append(LinkRegion(left, right, end))
+                    spans.append(LinkRegion(left, right, end, is_image=is_image))
                     _fragment_at(text, _SPACE.match(text, right + 1).end(), fragments)
                     skip_until = end
                     continue
@@ -383,12 +423,14 @@ def protected_links(
                 if following:
                     reference = _label_key(following[1]) if following[1] else label
                     if reference in references:
+                        target = targets.get(reference)
                         spans.append(LinkRegion(left, right if following[1] else left,
-                                                following.end(), targets.get(reference)))
+                                                following.end(), target, is_image and target is not None))
                         skip_until = following.end()
                         continue
                 if label in references:
-                    spans.append(LinkRegion(left, left, right, targets.get(label)))
+                    target = targets.get(label)
+                    spans.append(LinkRegion(left, left, right, target, is_image and target is not None))
                     continue
             citation = bisect_right(citations, left)
             if citation < len(citations) and citations[citation] < at:

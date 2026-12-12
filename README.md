@@ -6,7 +6,7 @@
 
 A Persian (Farsi) writing guide for AI assistants and editors. It has three parts that work together or alone:
 
-- **A rule set**: 201 rules for Iranian standard Persian, including 193 reviewed rules and 8 drafts. They cover sentence structure and natural word order, verb tense and mood, paragraph flow, removing translated or machine-like Persian, grammar, usage, punctuation, numbers and citations, Academy orthography (نیم‌فاصله), and meaning preservation. Each rule has guidance and examples. The corpus marks 195 rules as sourced and 6 as editorial practice.
+- **A rule set** for Iranian standard Persian. It covers sentence structure, verb tense and mood, paragraph flow, translated prose, grammar, usage, punctuation, numbers, citations, Academy orthography, and meaning preservation. Each rule has guidance and examples. The [generated rule index](skills/negaresh/references/rules-index.md) gives the current totals and labels draft rules.
 - **A skill** (standard Agent Skills `SKILL.md` folder) for Claude, Codex and other agents: how to write, copyedit, proofread or naturalize (روان‌سازی) a Persian text with the rules.
 - **An MCP server** (stdio and Streamable HTTP) for Claude, ChatGPT, Codex, Gemini CLI, Cursor, VS Code and any MCP client: deterministic checks (Arabic letters and letters of other languages, digits and number separators, spacing, half-spaces, quotes, invisible direction marks, variant spellings, listed calques, and sentence shapes typical of machine Persian), rule search, and validation of edits before they are applied.
 
@@ -124,7 +124,7 @@ uvx negaresh serve
 
 ### Claude Code (plugin)
 
-The plugin installs the skill. It starts no server: when a check is needed, the skill runs `uvx --from "negaresh>=0.4.9" negaresh check` or `… validate`, which exits as soon as it is done. The version floor makes uv fetch a CLI that includes the reviewed rule set and spelling corrections. In Claude Code:
+The plugin installs the skill. It starts no server: when a check is needed, the skill runs `uvx --from "negaresh>=0.4.10" negaresh check` or `… validate`, which exits as soon as it is done. The version floor makes uv fetch a CLI that includes the reviewed rule set and spelling corrections. In Claude Code:
 
 ```
 /plugin marketplace add Aricept094/negaresh
@@ -236,13 +236,13 @@ All tools are read-only. The server stores no text on disk. Each call takes up t
 negaresh doctor
 ```
 
-The diagnostic output includes the installed package, corpus, and mechanics revisions. The MCP `get_profile` summary also reports the mechanics revision.
+The diagnostic output includes the installed package, corpus, and mechanics revisions. `negaresh doctor`, `negaresh corpus-info`, and the MCP `get_profile` summary report rule counts by review status and evidence class.
 
 ```bash
 negaresh check draft.txt --profile academic
 ```
 
-For names, quoted passages, or other protected text, pass `--protect spans.json` to `check`. The file contains a JSON list such as `[{"locator":{"text":"نام دقیق"},"kind":"name"}]`. Offsets and locators refer to the full input file. For a long document, add `--chunked`. Chunking prefers whole paragraphs with LF or CRLF line endings. The checker uses the original document for number formatting, digit-script consistency, ezafe consistency, bracket balance, direction controls, spelling variants, listed expressions, and sentence patterns. Repetition checks count occurrences in the original paragraph even when it must be split. A finding that crosses a chunk boundary appears in `spanning_findings` with document-relative offsets. The result reports `truncated`, `findings_omitted`, and `auto_patch_set_omitted` for the whole document. If any entries were omitted, use `--chunk-size 1000` or a smaller limit to check with more, shorter chunks. Save the returned `document_revision` and `protected_spans`. Each item in `chunks` gives its original document offsets, exact `original_text`, and the usual `check` result with chunk-relative offsets. Use each item’s text and validation context together when validating its edits. Fragments of an oversized quote or code block are protected through validation. Markdown link destinations and reference identifiers, including footnote identifiers, are preserved even when the definition is in another chunk. The visible link text and footnote prose remain editable. A complete YAML metadata block at the beginning of a Markdown document is also protected. HTML tags, attributes, and comments are protected along with the contents of HTML code, preformatted, script, and style blocks. The checker also preserves dollar-delimited formulas, Pandoc citation keys and explicit anchor attributes. Simple Markdown headings are preserved when a same-file link relies on their generated anchor.
+For names, quoted passages, or other protected text, pass `--protect spans.json` to `check`. The file contains a JSON list such as `[{"locator":{"text":"نام دقیق"},"kind":"name"}]`. Offsets and locators refer to the full input file. For a long document, add `--chunked`. Chunking prefers whole paragraphs with LF or CRLF line endings. The checker scans the original document once, then reports findings in chunks. Findings that cross a chunk boundary or need an edit at a protected artificial edge appear in `spanning_findings` with document-relative offsets. The result reports `truncated`, `findings_omitted`, and `auto_patch_set_omitted` for the whole document. If findings are omitted inside a chunk, use a smaller `--chunk-size`. If many findings fall on artificial edges, try a larger chunk size to reduce the number of splits. Save the returned `document_revision` and `protected_spans`. Each item in `chunks` gives its original document offsets, exact `original_text`, and the usual `check` result with chunk-relative offsets. Use each item’s text and validation context together when validating its edits. Fragments of an oversized quote or code block are protected through validation. Markdown link destinations and reference identifiers, including footnote identifiers, are preserved even when the definition is in another chunk. The visible link text and footnote prose remain editable. A complete YAML metadata block at the beginning of a Markdown document is also protected. HTML tags, attributes, and comments are protected along with the contents of HTML code, preformatted, script, and style blocks. The checker also preserves dollar-delimited formulas, Pandoc citation keys and explicit anchor attributes. Simple Markdown headings are preserved when a same-file link relies on their generated anchor.
 
 ```bash
 negaresh validate draft.txt patches.json --out revised.txt
@@ -252,9 +252,13 @@ Before saving, the CLI checks whether the destination was created, removed, or m
 
 Existing tabs are protected as separators, including tabs before punctuation and tabs that mark empty cells at the end of a row. Text beside them remains editable.
 
-For Markdown pipe tables with a matching header and alignment row, validation preserves column separators and alignment while allowing edits within cells.
+For Markdown pipe tables with a matching header and alignment row, validation keeps each separator at its original cell boundary and preserves leading and trailing pipes and alignment. You can still edit cell contents.
 
 In Markdown prose, validation preserves explicit line breaks written with two or more trailing spaces or an unescaped backslash.
+
+An initial UTF-8 byte-order mark is preserved. It occupies the first code-point offset and leaves first-line Markdown recognition intact.
+
+The checker validates its automatic patch set before returning it, including the combined set for a chunked document. Changes it withholds from that set are flagged for review.
 
 For edits saved after a check, put `text_revision` and `protected_spans` from its `data.validation_context` in `patches.json` alongside `patches`. A change anywhere in the draft then fails validation. A bare list validates against the file supplied at invocation.
 
@@ -264,7 +268,11 @@ For a chunked document, use the same validate command with a JSON object contain
 
 To apply a reviewed `candidate_patch` from `spanning_findings`, add it to the plan’s `document_patches` list with a unique `patch_id`. Keep its document-relative offsets. Use `"chunks": []` if all your edits are in `document_patches`. Validation checks the document patches together with any chunk patches for overlap and protected text.
 
-Validation also rechecks Markdown link structure after combining edits. An edit to the visible label can pass while an edit that detaches that label from its destination fails. Introducing an earlier reference definition also fails when it changes an existing link’s destination or title. Validation also rejects edits that redirect a generated heading anchor or add a duplicate definition for an existing footnote ID.
+Validation also rechecks Markdown link structure after combining edits. It allows edits to visible labels and image descriptions, and rejects edits that detach a destination or change an existing link into an image or vice versa. Introducing an earlier reference definition also fails when it changes an existing link’s destination or title. Validation also rejects edits that redirect a generated heading anchor or add a duplicate definition for an existing footnote ID.
+
+In a Markdown footnote, you can revise the note’s prose. Validation rejects changing the indentation or blank separator in a way that moves existing text between the note and the document body.
+
+Validation also checks that closed Markdown code fences keep their boundaries and indentation after adjacent prose edits.
 
 ```bash
 negaresh search "نیم‌فاصله می"
@@ -272,7 +280,7 @@ negaresh search "نیم‌فاصله می"
 
 For a broad topic, add the sentence you are editing so search can rank more specific rules. MCP clients can pass the same sentence as `context_text` to `search_rules`. Use `--profile`, `--category`, or `--limit` to set the register, restrict the rule category, or cap the result count. Use a rule ID on its own or cite one or more rule IDs in a question. Search returns the cited rules in the order you mention them. You can also paste a punctuation mark or an invisible character such as a half-space on its own, or quote it in a question such as «؛» را کجا بگذارم؟
 
-Search for a listed spelling on its own or ask a spelling question such as «انقوزه» یا «انغوزه»؟. The CLI and `search_rules` include matching table entries, their sources, and any notes about accepted uses or differences between sources.
+Search for a listed spelling on its own or ask a spelling question such as `در نام این گیاه «انقوزه» یا «انغوزه» را بنویسم؟`. The CLI and `search_rules` include matching table entries, their sources, and any notes about accepted uses or differences between sources.
 
 ```bash
 negaresh search "نشانه گذاری" --context "نامه   رسید." --category punctuation --limit 3
@@ -290,18 +298,18 @@ Each command prints the same JSON as the matching MCP tool, runs once and exits.
 
 ## Rule families
 
-| Prefix | Family | Rules | Main sources |
-| --- | --- | --- | --- |
-| ORT | Orthography and spacing | 45 | Academy «دستور خطّ فارسی» (1401) |
-| GRM | Grammar, word order, tense and mood | 51 | Anvari and Ahmadi-Givi 1 and 2; Arzhang; Samiee; corpus studies |
-| USG | Usage and calques | 26 | the three grammars; Samiee |
-| STY | Style and sentence building | 21 | Samiee; editorial synthesis; translation studies |
-| PUN | Punctuation and characters | 18 | Samiee |
-| TRM | Numbers, dates, citations, notes, names | 11 | Samiee; Arzhang; Anvari and Ahmadi-Givi 2 |
-| INT | Meaning preservation | 10 | Samiee; editorial synthesis |
-| DSC | Paragraphs and discourse | 11 | Samiee; Anvari and Ahmadi-Givi 2 |
+| Prefix | Family | Main sources |
+| --- | --- | --- |
+| ORT | Orthography and spacing | Academy «دستور خطّ فارسی» (1401) |
+| GRM | Grammar, word order, tense and mood | Anvari and Ahmadi-Givi 1 and 2, Arzhang, Samiee, corpus studies |
+| USG | Usage and calques | The three grammars, Samiee |
+| STY | Style and sentence building | Samiee, editorial synthesis, translation studies |
+| PUN | Punctuation and characters | Samiee |
+| TRM | Numbers, dates, citations, notes, names | Samiee, Arzhang, Anvari and Ahmadi-Givi 2 |
+| INT | Meaning preservation | Samiee, editorial synthesis |
+| DSC | Paragraphs and discourse | Samiee, Anvari and Ahmadi-Givi 2 |
 
-Each rule has a severity (`error`, `convention`, `advisory`) and an evidence class. `sourced` rules name the book and page they come from, and some also name a journal article; `editorial_synthesis` rules reflect editorial judgment, sometimes with citations for context. The evidence class tells you how to cite a rule; the severity tells you how firmly to apply it.
+Each rule has a severity (`error`, `convention`, `advisory`), an evidence class, and a review status. `sourced` rules cite the supporting sources. `editorial_synthesis` rules reflect editorial judgment and may cite sources for context. Rules marked `draft` are pending editorial review.
 
 ## Edit the rules
 

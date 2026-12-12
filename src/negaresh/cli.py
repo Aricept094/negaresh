@@ -38,6 +38,7 @@ def _doctor() -> dict[str, object]:
                     rules=len(corpus.rules), profiles=len(corpus.profiles),
                     variant_spellings=len(corpus.lexicon.get("variant_spellings", {})), search_backend="in_memory_scan",
                     healthy=True)
+        info.update(corpus.rule_counts())
     except Exception as exc:
         info.update(healthy=False, problem=type(exc).__name__)
     return info
@@ -177,6 +178,7 @@ def main(argv: list[str] | None = None) -> int:
             from .document import document_chunks, project_detected_spans
             from pydantic import ValidationError
             from . import mechanics, patches
+            from .corpus import load
 
             try:
                 scope = api.ProtectedSpansInput(protected_spans=spans)
@@ -192,33 +194,33 @@ def main(argv: list[str] | None = None) -> int:
                 return 1
             chunks = []
             outcomes = {"findings_omitted": 0, "auto_patch_set_omitted": 0}
-            detected = mechanics.detect_protected(text)
-            pieces = list(document_chunks(text, args.chunk_size or api.MAX_TEXT, manual, detected_spans=detected))
-            # The full-text scan already knows about detected literals and
-            # quotations. Protection for their slices applies to chunk edits.
-            advisories = iter(mechanics.document_advisory_findings(
+            detected, structure = mechanics.detect_protected_with_structure(text)
+            pieces = document_chunks(text, args.chunk_size or api.MAX_TEXT, manual, detected_spans=detected)
+            findings = iter(mechanics.document_findings(
                 text, context.profile_id, manual, detected_spans=detected,
             ))
-            finding = next(advisories, None)
+            finding = next(findings, None)
             spanning = []
             for start, chunk, protected in pieces:
                 end = start + len(chunk)
                 local = []
-                while finding is not None and finding["start"] < end:
+                edges = patches.ProtectedRanges([span for span in protected if span["kind"] == "chunk_edge"])
+                while finding is not None and (finding["start"] < end or end == len(text)):
                     candidate = finding["candidate_patch"]
-                    if finding["end"] <= end:
+                    inside = finding["end"] <= end
+                    touches_edge = inside and candidate is not None and edges.touched(
+                        chunk, candidate["start"] - start, candidate["end"] - start, candidate["after"],
+                    )
+                    if inside and not touches_edge:
                         if candidate is not None:
                             candidate = {**candidate, "start": candidate["start"] - start, "end": candidate["end"] - start}
                         local.append({**finding, "start": finding["start"] - start,
                                       "end": finding["end"] - start, "candidate_patch": candidate})
                     else:
-                        ids = finding.pop("rule_ids_override")
-                        if candidate is not None:
-                            candidate = {**candidate, "rule_ids": ids}
-                        spanning.append({**finding, "rule_ids": ids, "candidate_patch": candidate})
-                    finding = next(advisories, None)
+                        spanning.append({**finding, "action": "flag"})
+                    finding = next(findings, None)
                 args_for_chunk = api.CheckMechanicsInput(text=chunk, protected_spans=protected, context=context)
-                env = api.check_mechanics(args_for_chunk, advisory_findings=local,
+                env = api.check_mechanics(args_for_chunk, precomputed_findings=local,
                                           detected_spans=project_detected_spans(detected, start, end))
                 if env["error"]:
                     _out(env)
@@ -227,6 +229,10 @@ def main(argv: list[str] | None = None) -> int:
                 chunks.append({"start": start, "end": end, "original_text": chunk, "check": data})
                 for field in outcomes:
                     outcomes[field] += data[field]
+            mechanics.screen_automatic_patches(
+                text, [(chunk["start"], chunk["check"]) for chunk in chunks],
+                [*manual, *detected], structure, set(load().rules),
+            )
             outcomes["findings_omitted"] += max(0, len(spanning) - mechanics.MAX_FINDINGS)
             _out({"document_revision": patches.checked_revision(text, manual), "protected_spans": manual,
                   "truncated": any(outcomes.values()), **outcomes, "chunks": chunks,

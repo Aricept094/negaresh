@@ -342,11 +342,24 @@ def test_cli_rule_and_profile(capsys):
     assert json.loads(capsys.readouterr().out)["status"] == "ok"
 
 
-def test_doctor_reports_the_mechanics_and_corpus_revisions():
+def test_corpus_info_and_doctor_report_the_same_rule_classifications():
+    from collections import Counter
     import subprocess
 
-    proc = subprocess.run([sys.executable, "-m", "negaresh.cli", "doctor"], check=True, capture_output=True)
-    data = json.loads(proc.stdout)
-    assert data["healthy"]
-    assert data["mechanics_version"] == mechanics.MECHANICS_VERSION
-    assert data["corpus_version"] == load().version
+    corpus = load()
+    commands = {
+        command: json.loads(subprocess.check_output([sys.executable, "-m", "negaresh.cli", command]))
+        for command in ("doctor", "corpus-info")
+    }
+    profile, error = api.call("get_profile", {})
+    assert not error
+    assert commands["corpus-info"] == profile["data"]
+    doctor = commands["doctor"]
+    assert doctor["healthy"]
+    assert doctor["mechanics_version"] == mechanics.MECHANICS_VERSION
+    assert doctor["corpus_version"] == corpus.version
+    for key, field in (("rule_status_counts", "status"), ("rule_evidence_counts", "evidence_class")):
+        expected = Counter(rule[field] for rule in corpus.rules.values())
+        assert Counter(doctor[key]) == Counter(profile["data"][key]) == expected
+    reviewed = doctor["rule_status_counts"]["reviewed"]
+    assert profile["data"]["review_status"] == f"{reviewed} of {len(corpus.rules)} rules are marked reviewed."

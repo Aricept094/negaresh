@@ -435,6 +435,83 @@ def test_cli_advisory_findings_keep_document_context_across_forced_splits(tmp_pa
     assert all(f["check"] not in {"M15", "M16"} for c in literary["chunks"] for f in c["check"]["findings"])
 
 
+@pytest.mark.parametrize("text,chunk_size", [
+    ("پیشینۀگزارشهايقديمي را بررسی کنید.", 8),
+    ("اين  متن از راه رسيد،ولی پيوست نداشت.", 11),
+    ("«اين يك نقل قول است.» و بیرونش يك متن. کد `يك واژه` را ببینید.", 7),
+])
+def test_chunked_cli_keeps_all_findings_and_original_coordinates(tmp_path, text, chunk_size):
+    source = tmp_path / "report.md"
+    source.write_bytes(text.encode())
+    output = subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "check", source, "--chunk-size", str(chunk_size),
+         "--profile", "professional"], check=True, capture_output=True,
+    )
+    document = json.loads(output.stdout)
+
+    def absolute(finding, offset):
+        candidate = finding["candidate_patch"]
+        if candidate is not None:
+            candidate = {**candidate, "start": candidate["start"] + offset, "end": candidate["end"] + offset}
+        return (finding["start"] + offset, finding["end"] + offset, finding["check"],
+                finding["text"], finding["rule_ids"], candidate)
+
+    whole = mechanics.check(text, profile_id="professional")
+    expected = [absolute(f, 0) for f in whole["findings"]]
+    actual = [absolute(f, 0) for f in document["spanning_findings"]]
+    for chunk in document["chunks"]:
+        actual.extend(absolute(f, chunk["start"]) for f in chunk["check"]["findings"])
+    assert sorted(actual, key=lambda row: row[:3]) == expected
+
+
+def test_cli_mechanical_candidate_at_a_chunk_edge_is_reviewable_at_document_scope(tmp_path):
+    text = "تصوير‌هایفروشگاه‌كاوش را آماده کنید."
+    source = tmp_path / "report.md"
+    source.write_bytes(text.encode())
+    output = subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "check", source, "--chunk-size", "8",
+         "--profile", "professional"], check=True, capture_output=True,
+    )
+    document = json.loads(output.stdout)
+    edge = next(f for f in document["spanning_findings"] if f["check"] == "M01" and f["text"] == "ك")
+    candidate = edge["candidate_patch"]
+    assert edge["action"] == "flag"
+    assert text[candidate["start"]:candidate["end"]] == "ك"
+    plan = {
+        "document_revision": document["document_revision"], "chunks": [],
+        "document_patches": [{"patch_id": "reviewed-letter", **candidate, "action_class": edge["action_class"]}],
+    }
+    data = validate_document(text, plan)["data"]
+    assert data["valid"] and data["revised_text"] == text.replace("ك", "ک")
+
+
+def test_chunked_cli_keeps_bom_and_first_line_code_when_saving(tmp_path):
+    fence = "\ufeff```txt\r\nيك يادداشت.\r\n\r\nاين کد است.\r\n```\r\n\r\n"
+    text = fence + "اين يك گزارش است.\r\n"
+    source, patch_file, revised = (tmp_path / name for name in ("source.md", "patches.json", "revised.md"))
+    source.write_bytes(text.encode("utf-8"))
+    check = subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "check", source, "--chunk-size", "22"],
+        check=True, capture_output=True,
+    )
+    document = json.loads(check.stdout)
+    assert len(document["chunks"]) > 2
+    plan = {
+        "document_revision": document["document_revision"],
+        "chunks": [
+            {"start": c["start"], "end": c["end"], "validation_context": c["check"]["validation_context"],
+             "patches": c["check"]["auto_patch_set"]}
+            for c in document["chunks"] if c["check"]["auto_patch_set"]
+        ],
+    }
+    patch_file.write_text(json.dumps(plan), encoding="utf-8")
+    subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "validate", source, patch_file, "--out", revised],
+        check=True, capture_output=True,
+    )
+    assert revised.read_bytes() == (fence + "این یک گزارش است.\r\n").encode("utf-8")
+
+
 @pytest.mark.parametrize("limit", [17, 24, 42])
 def test_chunked_validation_preserves_a_list_item_fence(limit, monkeypatch):
     monkeypatch.setattr(api, "MAX_TEXT", limit)
@@ -624,6 +701,8 @@ def test_direction_controls_keep_original_line_context_and_chunk_candidate_offse
     "این مبلغ ۱٬۲۳۴.۵۶ تومان است.",
     "رشد شاخص ۵ % در گزارش ثبت شد.",
     "نتیجهٔ رابطه = ۱۵ % (n + ۱) است.",
+    "باقی‌ماندهٔ ۱۵ % شمارنده را حساب کنید.",
+    "شمارهٔ سری ساخت ۰١.۲۵ روی جعبه است.",
     "رشد شاخص ۵\u202f% در گزارش ثبت شد.",
     "قیمت و نرخ ۰,۱۲۳ ثبت شد.",
 ])
@@ -650,6 +729,24 @@ def test_numeric_advice_uses_complete_values_and_original_labels(tmp_path, limit
     assert sorted(actual + across, key=lambda finding: finding[:2]) == expected
     if limit == 6 and "۱٬۲۳۴.۵۶" in text:
         assert across
+
+
+@pytest.mark.parametrize("limit", [8, 24, 55])
+def test_chunked_percent_spacing_uses_the_complete_equation(tmp_path, limit):
+    text = "در معادله، مقدار = ۱۵ ٪ شمارنده است.\n\nافزایش ۱۵ ٪ درآمد گزارش شد."
+    source = tmp_path / "source.txt"
+    source.write_bytes(text.encode())
+    checked = subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "check", source, "--chunk-size", str(limit), "--profile", "academic"],
+        check=True, capture_output=True,
+    )
+    doc = json.loads(checked.stdout)
+    findings = [
+        (chunk["start"] + finding["start"], finding["check"], finding["text"])
+        for chunk in doc["chunks"] for finding in chunk["check"]["findings"]
+        if finding["check"] in {"M03", "M04"}
+    ]
+    assert findings == [(text.rindex(" ٪"), "M04", " ")]
 
 
 @pytest.mark.parametrize("limit", [6, 11, 29])
@@ -763,6 +860,19 @@ def test_document_edit_cannot_redirect_a_reference_defined_in_another_chunk(monk
     assert result["revised_text"] is None
 
 
+def test_document_edit_preserves_image_type_when_the_reference_is_in_another_chunk(monkeypatch):
+    monkeypatch.setattr(api, "MAX_TEXT", 44)
+    text = "![تصویر][عکس]\n\n" + "این توضیح در متن است.\n\n" * 3 + "[عکس]: photo.png"
+    plan = _plan(text, api.MAX_TEXT)
+    assert len(plan["chunks"]) > 2
+    plan["document_patches"] = [{
+        "patch_id": "image-marker", "start": 0, "end": 1, "before": "!", "after": "",
+    }]
+    result = validate_document(text, plan)["data"]
+    assert result["issues"] == [{"code": "markdown_link_structure", "start": 1, "end": len("![تصویر][عکس]")}]
+    assert result["revised_text"] is None
+
+
 def test_document_edit_preserves_the_target_of_a_link_in_a_different_chunk(monkeypatch):
     monkeypatch.setattr(api, "MAX_TEXT", 50)
     text = "# بخش\n\n" + "این توضیح در بند اصلی است.\n\n" * 3 + "[ارجاع](#بخش)"
@@ -787,6 +897,47 @@ def test_document_edit_cannot_duplicate_a_footnote_in_another_chunk(monkeypatch)
     result = validate_document(text, plan)["data"]
     assert result["issues"] == [{"code": "markdown_footnote_duplicate", "label": "منبع"}]
     assert result["revised_text"] is None
+
+
+def test_document_edit_cannot_pull_a_body_paragraph_into_a_footnote(monkeypatch):
+    monkeypatch.setattr(api, "MAX_TEXT", 44)
+    text = "گزارش[^note].\r\n\r\n[^note]: توضیح نخست.\r\n\r\n    ادامهٔ توضیح.\r\n\r\nبند اصلی."
+    start = text.index("بند اصلی.")
+    plan = _plan(text, api.MAX_TEXT)
+    assert len(plan["chunks"]) > 1
+    plan["document_patches"] = [{
+        "patch_id": "indent", "start": start, "end": start, "before": "", "after": "    ",
+    }]
+    result = validate_document(text, plan)["data"]
+    assert not result["valid"]
+    assert result["issues"] == [{
+        "code": "markdown_footnote_structure", "start": text.index("[^note]:"), "end": start - 4,
+    }]
+    assert result["revised_text"] is None
+
+
+def test_chunked_cli_screens_automatic_edits_across_a_hard_break(tmp_path):
+    text = "سطر اول گزارش  \n‌\n\nاين يك گزارش است."
+    source = tmp_path / "report.md"
+    source.write_bytes(text.encode())
+    output = subprocess.run(
+        [sys.executable, "-m", "negaresh.cli", "check", source, "--chunk-size", "16"],
+        capture_output=True, check=True,
+    )
+    document = json.loads(output.stdout)
+    note = next(c["check"] for c in document["chunks"] if c["original_text"] == "‌\n\n")
+    assert not note["auto_patch_set"]
+    assert [(f["check"], f["action"]) for f in note["findings"]] == [("M07", "flag")]
+    plan = {
+        "document_revision": document["document_revision"],
+        "chunks": [
+            {"start": c["start"], "end": c["end"], "validation_context": c["check"]["validation_context"],
+             "patches": c["check"]["auto_patch_set"]}
+            for c in document["chunks"] if c["check"]["auto_patch_set"]
+        ],
+    }
+    data = validate_document(text, plan)["data"]
+    assert data["valid"] and data["revised_text"] == "سطر اول گزارش  \n‌\n\nاین یک گزارش است."
 
 
 def test_chunked_cli_preserves_tabs_next_to_punctuation_and_empty_cells(tmp_path):
@@ -823,6 +974,41 @@ def test_document_patch_preserves_table_columns_across_chunks(monkeypatch):
     at = text.index("مورد")
     plan["document_patches"] = [{"patch_id": "column", "start": at, "end": at, "before": "", "after": "|"}]
     assert validate_document(text, plan)["data"]["issues"][0]["code"] == "markdown_table_structure"
+
+
+def test_document_patches_cannot_swap_table_separators_without_changing_column_count(monkeypatch):
+    monkeypatch.setattr(api, "MAX_TEXT", 16)
+    text = "| گروه | پاسخ |\r\n| --- | --- |\r\n| گروه الف \\| گروه ب | ۱۰ |"
+    start, move = text.index("\\|"), text.index("| ۱۰")
+    plan = _plan(text, api.MAX_TEXT)
+    assert len(plan["chunks"]) > 2
+    plan["document_patches"] = [
+        {"patch_id": "unescape", "start": start, "end": start + 1, "before": "\\", "after": ""},
+        {"patch_id": "escape", "start": move, "end": move, "before": "", "after": "\\"},
+    ]
+    result = validate_document(text, plan)["data"]
+    assert result["issues"] == [{
+        "code": "markdown_table_structure", "start": text.index("| گروه الف"), "end": len(text),
+    }]
+    assert result["revised_text"] is None
+
+
+def test_document_plan_cannot_join_a_code_fence_to_prose_through_combined_edits(monkeypatch):
+    monkeypatch.setattr(api, "MAX_TEXT", 18)
+    text = "بند نخست. \n\n```txt\ncode\n```\n\nبند بعدی."
+    at = text.index("\n\n")
+    plan = _plan(text, api.MAX_TEXT)
+    assert len(plan["chunks"]) > 2
+    plan["chunks"] = []
+    proposals = [
+        {"patch_id": f"break-{offset}", "start": offset, "end": offset + 1, "before": "\n", "after": ""}
+        for offset in (at, at + 1)
+    ]
+    for patch in proposals:
+        assert validate_document(text, {**plan, "document_patches": [patch]})["data"]["valid"]
+    result = validate_document(text, {**plan, "document_patches": proposals})["data"]
+    assert not result["valid"] and result["revised_text"] is None
+    assert result["issues"][0]["code"] == "markdown_code_fence"
 
 
 def test_document_edit_cannot_remove_a_hard_break_between_chunks(monkeypatch):
