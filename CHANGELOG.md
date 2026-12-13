@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.4.11
+
+- Add eight advisory drafts covering conditions, requirements, tone, logical inference, classification, obligation, negation and counts per unit. The corpus now contains 193 reviewed rules and 19 drafts.
+- Improve Persian rule search for quoted phrases, spelling variants, grammar questions and comparisons. Keep explicit lookups ahead of unrelated context.
+- Update the writing skill and ChatGPT instructions and add 26 Persian writing evaluation prompts.
+- Preserve the blank line separating a Markdown table from the prose that follows it.
+
 ## 0.4.10
 
 - Add three draft rules covering authorship of translated footnotes, the scope and attribution of definitions, and agreement between tables and prose. The corpus now contains 193 reviewed rules and 11 drafts.

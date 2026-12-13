@@ -199,6 +199,11 @@ def test_http_mode_offers_chatgpt_search_and_fetch():
 
 
 @pytest.mark.parametrize("rid,status,evidence_class,summary", [
+    ("INT-019", "draft", "editorial_synthesis", "پیش‌نویس · جمع‌بندی ویراستاری"),
+    ("TRM-015", "draft", "sourced", "پیش‌نویس · منبع‌دار"),
+    ("DSC-014", "draft", "sourced", "پیش‌نویس · منبع‌دار"),
+    ("INT-018", "draft", "editorial_synthesis", "پیش‌نویس · جمع‌بندی ویراستاری"),
+    ("DSC-013", "draft", "sourced", "پیش‌نویس · منبع‌دار"),
     ("INT-015", "draft", "sourced", "پیش‌نویس · منبع‌دار"),
     ("TRM-003", "reviewed", "sourced", "بازبینی‌شده · منبع‌دار"),
     ("INT-004", "reviewed", "editorial_synthesis", "بازبینی‌شده · جمع‌بندی ویراستاری"),

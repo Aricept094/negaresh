@@ -68,7 +68,7 @@ Some rules also cite journal articles and editing columns: corpus studies of wri
 
 | Task | Ask for | What happens |
 | --- | --- | --- |
-| Write | «این را به فارسی بنویس» / "write this in Persian" | The model writes with a real subject and a finite verb for each action, no stock frames, natural order and tense. |
+| Write | «این را به فارسی بنویس» / "write this in Persian" | The model uses the reader, purpose and medium to choose the register. It preserves emphasis, attribution and uncertainty while drafting from the supplied facts. |
 | Copyedit | «ویرایش کن» | Grammar, usage and spelling are fixed. Sentences with machine or translated shapes get a proposed rebuild. |
 | Naturalize | «روانش کن»، «طبیعی‌ترش کن»، «ترجمه‌ای است» | Sentences and paragraphs are rebuilt from their meaning. Facts, hedges, actors, numbers and names are kept. |
 | Proofread | «غلط‌گیری کن» | Characters, spacing, half-spaces, spelling and punctuation only. |
@@ -124,7 +124,7 @@ uvx negaresh serve
 
 ### Claude Code (plugin)
 
-The plugin installs the skill. It starts no server: when a check is needed, the skill runs `uvx --from "negaresh>=0.4.10" negaresh check` or `… validate`, which exits as soon as it is done. The version floor makes uv fetch a CLI that includes the reviewed rule set and spelling corrections. In Claude Code:
+The plugin installs the skill. It starts no server: when a check is needed, the skill runs `uvx --from "negaresh>=0.4.11" negaresh check` or `… validate`, which exits as soon as it is done. The version floor makes uv fetch a CLI that includes the reviewed rule set and spelling corrections. In Claude Code:
 
 ```
 /plugin marketplace add Aricept094/negaresh
@@ -252,7 +252,7 @@ Before saving, the CLI checks whether the destination was created, removed, or m
 
 Existing tabs are protected as separators, including tabs before punctuation and tabs that mark empty cells at the end of a row. Text beside them remains editable.
 
-For Markdown pipe tables with a matching header and alignment row, validation keeps each separator at its original cell boundary and preserves leading and trailing pipes and alignment. You can still edit cell contents.
+For Markdown pipe tables with a matching header and alignment row, validation keeps each separator at its original cell boundary and preserves leading and trailing pipes and alignment. It also rejects edits that pull the following paragraph into the table. You can still edit cell contents.
 
 In Markdown prose, validation preserves explicit line breaks written with two or more trailing spaces or an unescaped backslash.
 
@@ -279,6 +279,8 @@ negaresh search "نیم‌فاصله می"
 ```
 
 For a broad topic, add the sentence you are editing so search can rank more specific rules. MCP clients can pass the same sentence as `context_text` to `search_rules`. Use `--profile`, `--category`, or `--limit` to set the register, restrict the rule category, or cap the result count. Use a rule ID on its own or cite one or more rule IDs in a question. Search returns the cited rules in the order you mention them. You can also paste a punctuation mark or an invisible character such as a half-space on its own, or quote it in a question such as «؛» را کجا بگذارم؟
+
+You can paste a rule title, alias, or example inside quotation marks, as in `«نامه   رسید.»`. Search accepts Arabic keyboard forms of ک and ی in titles and aliases. It preserves the letters and internal spacing of examples.
 
 Search for a listed spelling on its own or ask a spelling question such as `در نام این گیاه «انقوزه» یا «انغوزه» را بنویسم؟`. The CLI and `search_rules` include matching table entries, their sources, and any notes about accepted uses or differences between sources.
 
@@ -316,6 +318,8 @@ Each rule has a severity (`error`, `convention`, `advisory`), an evidence class,
 1. Edit the JSON in `corpus/rules/`.
 2. Run `python tools/build.py`. It validates the corpus and regenerates the bundle, the skill references and the rule book.
 3. Run `pytest`.
+
+When changing writing instructions, compare outputs with the [Persian writing evaluation briefs](docs/PERSIAN_WRITING_EVAL.md). Check meaning and attribution separately from reader preference.
 
 Do not edit generated files: `src/negaresh/data/corpus.json`, `skills/negaresh/references/rules-*.md`, `docs/RULEBOOK.md`.
 

@@ -37,6 +37,7 @@ INCLUDE = [
     "corpus",
     "tests",
     "docs/RULEBOOK.md",
+    "docs/PERSIAN_WRITING_EVAL.md",
     "tools/build.py",
     "tools/package.py",
     "pyproject.toml",

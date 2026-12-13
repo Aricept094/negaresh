@@ -255,6 +255,7 @@ class TableRow(NamedTuple):
     pipes: tuple[int, ...]
     leading_pipe: bool
     trailing_pipe: bool
+    last_in_table: bool = False
 
     @property
     def width(self) -> int:
@@ -299,6 +300,10 @@ def markdown_tables(
         literal = bisect_right(literal_ends, start)
         covered = literal < len(literals) and literals[literal][0] <= start and literals[literal][1] >= end
         if covered or not row.strip(" \t") or _TABLE_BLOCK.match(row):
+            if in_table:
+                # GFM can absorb plain prose as a row even without a single pipe.
+                last = next(reversed(rows))
+                rows[last] = rows[last]._replace(last_in_table=True)
             header = None
             in_table = False
             continue
@@ -325,6 +330,9 @@ def markdown_tables(
                 rows[start, end] = layout
                 in_table = True
         header = (start, end, layout) if pipes else None
+    if in_table:
+        last = next(reversed(rows))
+        rows[last] = rows[last]._replace(last_in_table=True)
     return spans, rows
 
 

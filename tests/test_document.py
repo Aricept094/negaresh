@@ -976,6 +976,26 @@ def test_document_patch_preserves_table_columns_across_chunks(monkeypatch):
     assert validate_document(text, plan)["data"]["issues"][0]["code"] == "markdown_table_structure"
 
 
+@pytest.mark.parametrize("body", ["", "| الف | ۱۰ |\r\n"])
+@pytest.mark.parametrize("remaining_blank", [False, True])
+def test_document_keeps_prose_outside_table(monkeypatch, body, remaining_blank):
+    monkeypatch.setattr(api, "MAX_TEXT", 16)
+    table = "| گروه | پاسخ |\r\n| --- | --- |\r\n" + body
+    text = table + "\r\n" * (1 + remaining_blank) + "این توضیح است."
+    plan = _plan(text, api.MAX_TEXT)
+    plan["document_patches"] = [{
+        "patch_id": "trim", "start": len(table), "end": len(table) + 2, "before": "\r\n", "after": "",
+    }]
+    result = validate_document(text, plan)["data"]
+    if remaining_blank:
+        assert result["revised_text"] == table + "\r\nاین توضیح است."
+    else:
+        assert result["issues"] == [{
+            "code": "markdown_table_structure", "start": table.rfind("\n", 0, -2) + 1, "end": len(table) - 2,
+        }]
+        assert result["revised_text"] is None
+
+
 def test_document_patches_cannot_swap_table_separators_without_changing_column_count(monkeypatch):
     monkeypatch.setattr(api, "MAX_TEXT", 16)
     text = "| گروه | پاسخ |\r\n| --- | --- |\r\n| گروه الف \\| گروه ب | ۱۰ |"

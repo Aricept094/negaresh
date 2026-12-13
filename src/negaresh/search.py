@@ -47,6 +47,26 @@ _REFERENCE_MISMATCH = re.compile(
 _PUBLICATION_YEAR = re.compile(r"(?<!\d)(?:1[234]\d{2}|19\d{2}|20\d{2})(?!\d)")
 _YEAR_CUE = re.compile(r"(?<!\w)(?:سال|تاریخ|years?)(?!\w)")
 _IN_TEXT_CUE = re.compile(r"(?<!\w)(?:متن|in-text)(?!\w)")
+_TABLE_SOURCE = re.compile(r"\b(?:جدول|جداول|tables?)\b")
+_PROSE_SOURCE = re.compile(r"\b(?:متن|چکیده|خلاصه|نتایج|یافته|abstract|summary|results|text)\b")
+_MEASURE = re.compile(
+    r"\b(?:(?:تعداد|شمار)(?!\s+(?:سطر|ردیف|ستون|صفحه|کلم|واژه|حرف|نویسه|رقم|خانه|خط))"
+    r"|درصد|میزان|نرخ|میانگین|فراوانی|percentage|rate|mean)\b"
+    r"|\b(?:patient|participant|sample|case|response)\s+counts?\b"
+)
+_DIGIT_STYLE = re.compile(
+    r"\b(?:فارسی\s+یا\s+لاتین|لاتین\s+یا\s+فارسی|(?:اعداد|رقم|عدد|ارقام)\b.{0,30}"
+    r"(?:فارسی|لاتین|به\s+حروف)|(?:persian|latin)\s+(?:digits|numerals))\b"
+)
+_DISAGREEMENT = re.compile(
+    r"\b(?:نمی[ \u200c]*(?:خواند|خوانند|خورد|خورند)|اختلاف|مغایرت|متفاوت|ناسازگار"
+    r"|(?:تطابق|همخوانی)\s+ندار(?:د|ند)|mismatch|disagree[sd]?|differ(?:s|ent)?)\b"
+)
+_REPORT_TOKEN = re.compile(
+    rf"(?P<table>{_TABLE_SOURCE.pattern})|(?P<prose>{_PROSE_SOURCE.pattern})"
+    r"|(?P<verb>\b(?:says|reports|lists|shows)\s+)?(?<![\d.٫])(?P<value>\d+(?:[.٫]\d+)?)"
+    r"(?:\s*(?P<unit>%|٪|درصد\b|percent\b|نفر\b|patients?\b|participants?\b))?"
+)
 
 _DEFINITION_SETTING = r"(?:پژوهش|مطالعه|بررسی|پیمایش|گزارش|پروژه|طرح|ازمایش|تحلیل)"
 _QUOTED_LABEL = "\uffff"
@@ -87,24 +107,77 @@ _CLAUSE_BREAK = re.compile(r"[.!?؟؛;\r\n]+")
 
 # Some questions illustrate a relation without naming it. Require both the
 # construction and a question about the inference before boosting its rule.
-_PREREQUISITE_QUESTION = re.compile(
-    r"""(?x)
-    (?<!\w)بدون[ \u200c]+(?P<requirement>[^\W\d_]+)
-    [^.!?؟؛;\r\n]{0,80}(?<!\w)(?:نمی[ \u200c]*\w+|ممنوع[ ]است)(?!\w)
-    [^.!?؟؛;\r\n]{0,25}[.؛،]\s*
-    [^.!?؟؛;\r\n]{0,45}(?<!\w)(?P=requirement)(?!\w)
-    [^.!?؟؛;\r\n]{0,65}(?<!\w)(?:حتما|قطعا)(?!\w)(?!\s+باید)
-    [^.!?؟؛;\r\n]{0,55}[؟?]
-    """
+_REQUIREMENT = re.compile(
+    r"\b(?:بدون[ \u200c]+(?P<without>[^\W\d_]+).{0,80}\b(?:نمی[ \u200c]*\w+|ممنوع\s+است)"
+    r"|تا\s+(?P<until>\w+).{0,65}\bن\w+(?:ید|ند|یم|م|ی|د)\b.{1,60}\bنمی[ \u200c]*\w+"
+    r"|(?:منوط\s+به|مشروط\s+به|فقط\s+با)\s+(?P<condition>\w+)"
+    r"|(?P<only>فقط\s+(?:کسانی|افرادی)\s+که))\b"
 )
-_ANALOGY_QUESTION = re.compile(
-    r"""(?x)
-    (?<!\w)(?:مثل|مانند|شبیه)[ \u200c]+[^.!?؟؛;،\r\n]{1,55}
-    (?:،\s*|\s+)(?:پس|بنابراین)\s+[^.!?؟؛;\r\n]{1,80}[.؛]\s*
-    [^.!?؟؛;\r\n]{0,45}(?<!\w)(?:ایراد|اعتبار|درستی)
-    [^.!?؟؛;\r\n]{0,22}(?<!\w)(?:دلیل|استدلال|نتیجه)(?!\w)
-    [^.!?؟؛;\r\n]{0,45}[؟?]
-    """
+_SUFFICIENCY = re.compile(
+    r"\b(?:حتما|قطعا|تضمین\s+می[ \u200c]*کند|بس\s+است|کافی\s+است"
+    r"|(?:پس|یعنی)\s+هر[ \u200c]*(?:کس|کسی|فردی))\b"
+)
+_OBLIGATION = re.compile(r"\b(?:باید|موظف|ملزم|لازم\s+است)\b")
+_INFERENCE_SPLIT = re.compile(r"[.؛;\r\n]+|،\s*(?=(?:ایا|یعنی|پس|اگر)\b)")
+_UNIVERSAL = re.compile(r"\b(?:پس|یعنی)\s+هر[ \u200c]*(?:کس|کسی|فردی)\b")
+_INFERENCE_CUE = re.compile(r"\b(?:پس|یعنی|اگر|تضمین|صرف|به[ \u200c]*تنهایی)\b")
+_INFERENCE_STOP = _STOP | {
+    "کسانی", "افرادی", "فقط", "شود", "شده", "شوند", "کنند", "کند", "اند", "دارند", "دارد",
+    "بدون", "منوط", "مشروط", "نمی", "ممنوع",
+}
+_CONDITION_CUE = re.compile(
+    r"\b(?:بعد|پس)\s+از\s+[«“\x22]?\s*اگر\b|\b(?:جمله|فعل)\s+شرطی?\b"
+    r"|\bاگر\s+(?:فردا|پس[ \u200c]*فردا|(?:سال|ماه|هفته)\s+(?:بعد|اینده))\b"
+)
+_CONDITION_MOOD = re.compile(r"\b(?:التزامی|اخباری|ماضی|مضارع|وجه|زمان\s+فعل)\b")
+_UNREAL = re.compile(r"\b(?:محال|غیر[ \u200c]*ممکن|ناممکن|خلاف\s+واقع|تحقق[ \u200c]*نیافته)\b")
+_COMMA_PLACEMENT = re.compile(
+    r"\b(?:جای\s+(?:ویرگول|کاما)|(?:ویرگول|کاما)\s+(?:لازم|نیاز|می[ \u200c]*اید|"
+    r"(?:ب|می[ \u200c]*)گذار\w+|را\s+کجا)|(?:قبل|بعد|پس|پیش)\s+از\b.{1,45}\b(?:ویرگول|کاما))\b"
+)
+_OTHER_MARK = re.compile(r"\b(?:نقطه|فاصله|اعشار\w*|لاتین|انگلیسی|هزارگان|گیومه|ممیز)\b")
+_SIMILE = r"\b(?:مثل|مانند|شبیه)\b(?!\s+(?:همیشه|دیروز|پارسال|دفعه|سال\s+قبل|گذشته)\b)"
+_ANALOGY_ARGUMENT = re.compile(
+    rf"(?:{_SIMILE}|\bتشبیه\b).{{1,90}}\b(?:پس|بنابراین|در\s+نتیجه|نتیجه\s+گرفت\w*)\b"
+    rf"|\bچون\b.{{1,55}}{_SIMILE}.{{1,55}}،\s*\S+"
+)
+_ANALOGY_TOPIC = re.compile(r"\b(?:استدلالی?|دلیل|نتیجه|قیاس|تمثیل)\b")
+_ANALOGY_EVALUATION = re.compile(
+    r"\b(?:ایراد|اشکال|اعتبار|درستی|معتبر|درست|منطقی|قانع[ \u200c]*کننده|موجه)\b"
+)
+_DIRECT_ANALOGY = re.compile(
+    r"\b(?:از\s+(?:این\s+)?شباهت\b.{0,80}\bنتیجه\s+(?:گرفت\w*|بگیر\w*)"
+    r"|شباهت\b.{0,65}\bبرای\s+نتیجه[ \u200c]*گیری\s+(?:کافی|بس)"
+    r"|analogy\b.{0,40}\b(?:support|justify|prove|warrant)\w*\b.{0,35}\b(?:conclusion|claim))\b"
+)
+_WORDING_CUE = re.compile(r"\b(?:املا|رسم[ \u200c]*الخط|نیم[ \u200c]*فاصله|ویرگول|نشانه[ \u200c]*گذاری|تلفظ|درست\s+نوشته)\b")
+_MODAL_FORCE = re.compile(
+    r"\b(?:(?P<optional>(?:لازم|الزامی|اجباری)\s+نیست|اختیاری|نیازی\s+نیست)"
+    r"|(?P<prohibited>نباید|ممنوع|قدغن)|(?P<required>باید|الزامی|اجباری)"
+    r"|(?P<advice>بهتر\s+است|توصیه))\b"
+)
+_MODAL_COMPARISON = re.compile(
+    r"\b(?:فرق|تفاوت|به\s+جای|عوض|تبدیل|تغییر|بنویس\w*|جایگزین|یا)\b"
+)
+_MODAL_FORM = re.compile(r"\b(?:گیومه|وجهی?|نفی|نون|حرف|یای|کاف|فاصله|نشانه)\b")
+_PREMISE = re.compile(r"\b(?:مقدمات|مقدمه[ \u200c]+ها|(?:دو|چند|هر|یک)\s+مقدمه|premises?)\b")
+_DEDUCTION = re.compile(r"\b(?:نتیجه|استنتاج|استدلال|conclusion|deduction)\b")
+_VALIDITY = re.compile(r"\b(?:درست|درستی|غلط|نادرست|صحت|معتبر|اعتبار|true|false|valid|invalid)\b")
+_EDIT_REASON = re.compile(
+    r"\b(?:(?:دلیل|علت|چرایی)\s+(?:بازنویسی|ویرایش|اصلاحات|تغییر(?:ات)?\s+(?:متن|بند|عبارت|فعل|واژه|جمله|عنوان))"
+    r"|چرا\b.{1,55}\b(?:عبارت|واژه|بند|فعل|جمله|عنوان)\b.{1,55}\b(?:عوض|تغییر|حذف))\b"
+)
+_EDIT_ACCOUNT = re.compile(
+    r"\b(?:ثبت\s+کن\w*|گزارش\s+(?:کن|بد)\w*|(?:توضیح|نشان)\s+(?:بد|د)\w*|مستند\s+کن\w*)\b"
+)
+_COMPARISON_SIDES = re.compile(
+    r"\b(?:دو\s+(?:طرف|سوی?)|(?:طرف|سوی?)\s+دوم)\b"
+)
+_COMPARISON_FORM = re.compile(
+    r"\b(?:ساختار|هم[ \u200c]*(?:جنس|ساخت|پایه)|تکرار|موازی|حذف|دوباره|همسان)\b"
+)
+_REPEAT_TERM = re.compile(
+    r"\b(?P<term>\w{2,})\s+را\s+(?:دوباره\s+(?:بیاور\w*|بنویس\w*)|تکرار\s+کن\w*)\b"
 )
 
 # These terms describe registers in the authored exception text. They affect
@@ -118,6 +191,172 @@ _EXCEPTION_TERMS = {
     "academic": ("نوشتهٔ علمی", "متن علمی", "مقالهٔ پژوهشی"),
     "professional": ("متن اداری", "نامهٔ اداری", "قرارداد"),
 }
+
+
+def _classification_question(query: str) -> str | None:
+    for clause in _CLAUSE_BREAK.split(query):
+        if _WORDING_CUE.search(clause) or not re.search(
+            r"\b(?:تقسیم|دسته|طبقه|گروه|رده)[ \u200c]*بندی\b", clause
+        ):
+            continue
+        if re.search(r"\b(?:بندها|پاراگراف[ \u200c]*ها)\b", clause) and re.search(r"\bمتن\s+به\b", clause):
+            return "DSC-005"
+        if (re.search(r"\b(?:بار\s+دیگر|همزمان|هم[ \u200c]زمان)\b", clause)
+                and len(re.findall(r"\bبر\s+(?:اساس|حسب|مبنای)\b", clause)) > 1):
+            return "DSC-005"
+        if not re.search(r"\b(?:ملاک|معیار|مبنا)\b", clause):
+            continue
+        # A consistent classification can still be irrelevant to the reader.
+        if re.search(r"\b(?:خلط|امیختن|ترکیب|(?:دو|چند)\s+(?:ملاک|معیار|مبنا))\b", clause):
+            return "DSC-005"
+        if re.search(r"\b(?:هدف|مقصود|نیاز\s+خواننده|ربط|ارتباط|نامربوط)\b", clause):
+            return "DSC-014"
+    return None
+
+
+def _scope_question(query: str) -> str | None:
+    # Keep both cues in one question. A quoted example alone does not tell
+    # us whether the writer wants to change its meaning or its spelling.
+    # A question mark inside «…؟» belongs to the example.
+    for clause in re.split(r'[.!؛;\r\n]+|[؟?](?![»”"])', query):
+        if (_WORDING_CUE.search(clause) or re.search(r"\b(?:گیومه|فاصله|یای|کاف|پیوسته)\b", clause)
+                or re.search(r"\b(?:چطور|چگونه)\s+بنویس\w*\b", clause)):
+            continue
+        if re.search(r"\b(?:همه|برخی|بعضی)\b", clause) and re.search(
+            r"\b(?:فعل\s+(?:مفرد|جمع)|مطابقت\s+فعل|فعل\w*.{0,20}مفرد\s+یا\s+جمع)\b", clause
+        ):
+            return "GRM-005"
+        if (re.search(r"\b(?:هیچ|هرگز)\b(?![ \u200c]*(?:کس|کدام|یک)\b)", clause)
+                and re.search(r'\b(?:پرسش\w*|سوال\w*)\b|[؟?][»”"]', clause)
+                and re.search(r"\bفعل\s+(?:را\s+)?(?:مثبت|منفی)\b", clause)):
+            return "GRM-050"
+        if re.search(r"\bفقط\b", clause):
+            position = re.search(r"\b(?:قبل|بعد|جای|جا[ \u200c]*به[ \u200c]*جایی)\b", clause)
+            meaning = re.search(r"\b(?:معنی\w*|معنا\w*|مفهوم\w*|تاکید)\b", clause)
+            left, _, right = clause.partition(" یا ")
+            if (position and meaning) or (re.search(r"\bفقط\b", left) and re.search(r"\bفقط\b", right)):
+                return "GRM-022"
+        if (re.search(r"\b(?:معلوم|مشخص|روشن)\s+نیست\b", clause)
+                and re.search(r"\b(?:نشده|نکرده|نداده|نبوده|نیفتاده|نرسیده|نگرفته)\s+است\b", clause)
+                and re.search(r"\b(?:نوشت|بنویس\w*|معنا\w*|معنی\w*|یعنی|فرق|تفاوت|یا|جایگزین|تبدیل)\b", clause)):
+            return "INT-019"
+        if re.search(r"\bهمه\b", clause) and re.search(r"\bهیچ\b", clause) and re.search(
+            r"\b(?:معنا\w*|معنی\w*|فرق|تفاوت|یعنی|نفی|جایگزین)\b", clause
+        ):
+            return "INT-019"
+        if re.search(r"\bهر(?:کدام|یک)?\b", clause) and re.search(rf"\b{_CARDINAL}\b", clause) and (
+            re.search(r"\b(?:در\s+مجموع|در\s+کل|روی\s+هم|جمع\s+کل)\b", clause)
+            or re.search(r'\bحذف\s+[«“"]?هر\b|\bهر[»”"]?\s+را\s+(?:بردار\w*|حذف)\b', clause)
+        ):
+            return "TRM-015"
+    return None
+
+
+def _modal_comparison(query: str) -> bool:
+    # A single occurrence of باید may concern mood, tense or inference.
+    for clause in _CLAUSE_BREAK.split(query):
+        if not _MODAL_COMPARISON.search(clause):
+            continue
+        if _WORDING_CUE.search(clause) or _CONDITION_MOOD.search(clause) or _MODAL_FORM.search(clause):
+            continue
+        if len({m.lastgroup for m in _MODAL_FORCE.finditer(clause)}) > 1:
+            return True
+    return False
+
+
+def _analogy_question(query: str) -> bool:
+    # Keep the conclusion with its premise. An unrelated comparison in an
+    # earlier sentence cannot turn a generic reasoning question into an analogy.
+    for passage in re.split(r"[؟?]", query)[:-1]:
+        parts = re.split(r"[.!\r\n]+|[؛;](?!\s*(?:پس|بنابراین)\b)", passage)
+        question = parts[-1]
+        if _WORDING_CUE.search(question):
+            continue
+        if _DIRECT_ANALOGY.search(question):
+            return True
+        if not (_ANALOGY_TOPIC.search(question) and _ANALOGY_EVALUATION.search(question)):
+            continue
+        if re.search(r"\b(?:قیاس|تمثیل)\b(?!\s+با\b)", question) or any(
+            _ANALOGY_ARGUMENT.search(p) for p in parts[-2:]
+        ):
+            return True
+    return False
+
+
+def _comparison_question(query: str) -> bool:
+    if _WORDING_CUE.search(query):
+        return False
+    if re.search(r"\bمقایسه\b", query):
+        if re.search(r"\b(?:ساختار|ساخت|صورت)\s+(?:این\s+)?جمله\b", query):
+            return True
+        if _COMPARISON_SIDES.search(query) and _COMPARISON_FORM.search(query):
+            return True
+        if re.search(r"\b(?:چه|کدام)\s+(?:کلمه|واژه|اسم|عبارت)\b.{0,18}\b(?:افتاده|حذف)\b", query):
+            return True
+        if "در مقایسه با" in query and "نسبت به" in query and "با هم" in query:
+            return True
+    repeat = _REPEAT_TERM.search(query)
+    if not repeat:
+        return False
+    example = query[:repeat.start()]
+    return bool(re.search(r"\bاز\s+(?!حد\b).{1,40}\b(?:بیشتر|کمتر|بالاتر|پایین[ \u200c]*تر)\b"
+                          r"|\b(?:بیشتر|کمتر|بالاتر|پایین[ \u200c]*تر)\s+از\s+(?!حد\b)\S", example)
+                and repeat["term"] in search_tokens(example))
+
+
+def _prerequisite_question(query: str) -> bool:
+    for premise, question in pairwise(_INFERENCE_SPLIT.split(query)):
+        requirement = _REQUIREMENT.search(premise)
+        if not requirement or not re.search(r"[؟?]", question):
+            continue
+        question = re.split(r"[؟?]", question, 1)[0]
+        if _OBLIGATION.search(question) or not _SUFFICIENCY.search(question):
+            continue
+        # A question about a separate obligation or unrelated event is not
+        # asking whether satisfying the requirement guarantees the outcome.
+        shared = (set(search_tokens(premise)) & set(search_tokens(question))) - _INFERENCE_STOP
+        # Half-space compounds yield both the parts and a joined spelling.
+        # Count their original words once when checking for a repeated outcome.
+        repeated = {word for word in _SPELLING_WORD.findall(premise)
+                    if len(word) >= 3 and word.replace(ZWNJ, "") in shared}
+        if requirement["only"]:
+            if _UNIVERSAL.search(question) and len(repeated) >= 2:
+                return True
+        elif requirement[requirement.lastgroup] in shared and (_INFERENCE_CUE.search(question) or len(repeated) >= 2):
+            return True
+    return False
+
+
+def _table_mismatch_question(query: str) -> bool:
+    if not (_TABLE_SOURCE.search(query) and _PROSE_SOURCE.search(query)):
+        return False
+    if _DIGIT_STYLE.search(query):
+        return False
+    if _MEASURE.search(query) and _DISAGREEMENT.search(query):
+        return True
+    # Ignore table numbers and avoid comparing a headcount with a percentage.
+    source = None
+    seen = {}
+    for match in _REPORT_TOKEN.finditer(query):
+        if match.lastgroup in ("table", "prose"):
+            source = match.lastgroup
+            continue
+        if not source:
+            continue
+        other = "table" if source == "prose" else "prose"
+        unit = match["unit"]
+        kind = "percent" if unit in ("%", "٪", "درصد", "percent") else "count"
+        if not unit:
+            # Only inherit an omitted unit when the other source gives a count.
+            if not match["verb"] or (other, "count") not in seen:
+                continue
+        value = match["value"]
+        integer, _, fraction = value.replace("٫", ".").partition(".")
+        number = (integer.lstrip("0"), fraction.rstrip("0"))
+        if (other, kind) in seen and seen[other, kind] != number:
+            return True
+        seen[source, kind] = number
+    return False
 
 
 def _reference_mismatch_question(query: str) -> bool:
@@ -302,7 +541,8 @@ def search(
     if not context_text or query.strip() == context_text.strip():
         return _rank_rules(query, limit=limit, **options)
     depth = max(8, limit * 2)
-    query_hits = _rank_rules(query, limit=depth, **options)
+    direct_ids: set[str] = set()
+    query_hits = _rank_rules(query, limit=depth, direct_ids=direct_ids, **options)
     context_hits = _rank_rules(context_text, limit=depth, **options)
     if not query_hits or not context_hits:
         return (query_hits or context_hits)[:limit]
@@ -315,12 +555,18 @@ def search(
         context_rank, supporting = by_context.get(rid, (0, None))
         # Keep explicit lookups ahead of contextual discovery. A verbatim
         # corpus example can otherwise supply more precise evidence than a topic.
-        direct_exact = direct and direct["match_rationale"] in {
-            "title", "alias", "example", "spelling_variant", "reference_mismatch",
-        }
+        direct_exact = rid in direct_ids
         context_example = bool(supporting and supporting.get("matched_example"))
         band = 2 if direct_exact else int(context_example)
-        score = (1 / (4 + query_rank) if query_rank else 0) + (0.8 / (4 + context_rank) if context_rank else 0)
+        query_score = 1 / (4 + query_rank) if query_rank else 0
+        context_score = 0.8 / (4 + context_rank) if context_rank else 0
+        # Two incidental token overlaps can otherwise displace the specific
+        # phrase the user supplied as context. Keep the stronger overlap.
+        if (direct and supporting and direct["match_rationale"] == supporting["match_rationale"] == "lexical"
+                and context_hits[0]["match_rationale"] != "lexical"):
+            score = max(query_score, context_score)
+        else:
+            score = query_score + context_score
         if direct_exact:
             score = -query_rank
         hit = dict(direct or supporting)
@@ -336,6 +582,7 @@ def search(
 def _rank_rules(
     query: str,
     *,
+    direct_ids: set[str] | None = None,
     category: str | None = None,
     profile_id: str | None = None,
     limit: int = 5,
@@ -351,23 +598,41 @@ def _rank_rules(
     index = _index() if corpus is load() else _build_index(corpus)
     written = query.strip() or query.strip(" \t\r\n")
     literal = written.casefold()
-    quoted_symbol = written[1:-1] if len(written) > 2 and _SYMBOL_QUOTES.get(written[0]) == written[-1] else ""
-    if any(ch.isalnum() for ch in quoted_symbol):
-        quoted_symbol = ""
+    # A title or example may itself include quotation marks. Prefer that
+    # literal match, then allow one outer pair around the whole lookup.
+    lookup = written
+    keyboard_label = literal.translate(_SPELLING_LETTERS)
+    if len(written) > 2 and _SYMBOL_QUOTES.get(written[0]) == written[-1] and not any(
+        literal in entry["literal_titles"] or literal in entry["literal_aliases"] or written in entry["examples"]
+        or keyboard_label in entry["literal_titles"] or keyboard_label in entry["literal_aliases"]
+        for entry in index.values()
+    ):
+        lookup = written[1:-1].strip(" \t\r\n")
+        literal = lookup.casefold()
+        keyboard_label = literal.translate(_SPELLING_LETTERS)
     symbol_mentions = {
         symbol for groups in _QUOTED_TEXT.findall(written)
         for group in groups if (symbol := group.strip(" \t\r\n")) and not any(ch.isalnum() for ch in symbol)
     }
-    q_fold = fold(query).strip()
+    # In this construction قیاس introduces a comparison.
+    q_fold = re.sub(r"\bدر\s+قیاس\s+با\b", "در مقایسه با", fold(query).strip())
     query_phrase = _phrase_key(q_fold)
     has_counter = bool(_COUNT_EXPRESSION.search(q_fold))
-    reasoning_matches = {
-        rid for rid, pattern in (("GRM-051", _PREREQUISITE_QUESTION), ("DSC-009", _ANALOGY_QUESTION))
-        if pattern.search(q_fold)
-    }
+    prerequisite = _prerequisite_question(q_fold)
+    condition_mood = _CONDITION_CUE.search(q_fold) and _CONDITION_MOOD.search(q_fold)
+    condition_rule = "GRM-015" if _UNREAL.search(q_fold) else "GRM-052"
+    comma_placement = _COMMA_PLACEMENT.search(q_fold) and not _OTHER_MARK.search(q_fold)
+    analogy = _analogy_question(q_fold)
+    deduction = (not analogy and _PREMISE.search(q_fold) and _DEDUCTION.search(q_fold)
+                 and _VALIDITY.search(q_fold) and not _WORDING_CUE.search(q_fold))
+    modal_comparison = _modal_comparison(q_fold)
+    topic_rule = _scope_question(q_fold) or _classification_question(q_fold)
+    edit_account = _EDIT_REASON.search(q_fold) and _EDIT_ACCOUNT.search(q_fold)
+    comparison = _comparison_question(q_fold)
     local_definition = _local_definition_question(q_fold)
     reference_mismatch = _reference_mismatch_question(q_fold)
-    q_tokens = [stem_variants(t) for t in dict.fromkeys(search_tokens(query)) if t not in _STOP]
+    table_mismatch = _table_mismatch_question(q_fold)
+    q_tokens = [stem_variants(t) for t in dict.fromkeys(search_tokens(q_fold)) if t not in _STOP]
     if not literal:
         return []
     scored: list[tuple[int, float, str, str, list[dict[str, Any]]]] = []
@@ -380,11 +645,17 @@ def _rank_rules(
         exact = 0
         spelling = _spelling_matches(written, entry["spelling_forms"]) if entry["spelling_forms"] else []
         if literal in entry["literal_titles"]:
-            exact, score, rationale = 4, 20.0, "title"
-        elif literal in entry["literal_aliases"] or quoted_symbol in entry["literal_aliases"]:
-            exact, score, rationale = 3, 20.0, "alias"
-        elif written in entry["examples"]:
-            exact, score, rationale = 2, 20.0, "example"
+            exact, score, rationale = 6, 20.0, "title"
+        elif literal in entry["literal_aliases"]:
+            exact, score, rationale = 5, 20.0, "alias"
+        elif lookup in entry["examples"]:
+            exact, score, rationale = 4, 20.0, "example"
+        # A keyboard variant of a label is stronger than a lossy match.
+        # Keep examples literal, including the letters they illustrate.
+        elif keyboard_label in entry["literal_titles"]:
+            exact, score, rationale = 3, 20.0, "title"
+        elif keyboard_label in entry["literal_aliases"]:
+            exact, score, rationale = 2, 20.0, "alias"
         elif q_fold and q_fold in entry["alias_phrases"]:
             exact = 1
             score += 20.0
@@ -395,6 +666,22 @@ def _rank_rules(
             exact, score, rationale = 1, 20.0, "spelling_variant"
         elif reference_mismatch and rid == "TRM-014":
             exact, score, rationale = 1, 20.0, "reference_mismatch"
+        elif table_mismatch and rid == "INT-017":
+            exact, score, rationale = 1, 20.0, "table_mismatch"
+        elif prerequisite and rid == "GRM-051":
+            exact, score, rationale = 1, 20.0, "normalized"
+        elif condition_mood and rid == condition_rule:
+            exact, score, rationale = 1, 20.0, "normalized"
+        elif comma_placement and rid == "PUN-002":
+            exact, score, rationale = 1, 20.0, "normalized"
+        elif (analogy and rid == "DSC-009") or (comparison and rid == "DSC-006"):
+            exact, score, rationale = 1, 20.0, "normalized"
+        elif (deduction and rid == "DSC-013") or (modal_comparison and rid == "INT-018"):
+            exact, score, rationale = 1, 20.0, "normalized"
+        elif edit_account and rid == "INT-006":
+            exact, score, rationale = 1, 20.0, "normalized"
+        elif rid == topic_rule:
+            exact, score, rationale = 1, 20.0, "normalized"
         elif local_definition and rid == "DSC-012":
             score, rationale = 20.0, "definition_scope"
         elif q_fold and len(q_fold) >= 3 and (
@@ -409,9 +696,6 @@ def _rank_rules(
         if has_counter and entry["has_counter_alias"] and not exact:
             score += 12.0
             rationale = "normalized"
-        if rid in reasoning_matches and not exact:
-            score += 14.0
-            rationale = "normalized"
         for variants in q_tokens:
             score += max(entry["term_scores"].get(term, 0.0) for term in variants)
         if score <= 0:
@@ -420,10 +704,14 @@ def _rank_rules(
             score *= 0.85 if profile_id in entry["exception_registers"] else 0.5
         scored.append((exact, score, rid, rationale, spelling))
     scored.sort(key=lambda s: (-s[0], -s[1], s[2]))
+    if direct_ids is not None:
+        # Preserve the ranking decision even when a normalized match and a
+        # weaker phrase overlap share the same public rationale.
+        direct_ids.update(rid for exact, _, rid, _, _ in scored[:limit] if exact)
     floor = max(2.0, scored[0][1] * 0.25) if scored else 0
     return [
         {"rule": corpus.rules[rid], "match_rationale": rationale, "applies_to_profile": _applies(corpus.rules[rid], profile_id),
-         "matched_example": index[rid]["examples"].get(written), "spelling_entries": spelling}
+         "matched_example": index[rid]["examples"].get(lookup), "spelling_entries": spelling}
         for exact, score, rid, rationale, spelling in scored[:limit]
         if exact or score >= floor
     ]

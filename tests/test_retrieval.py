@@ -135,8 +135,42 @@ def test_verbatim_titles_and_aliases_remain_discoverable():
         for label in [rule["title_fa"], rule["title_en"], *rule["aliases"]]:
             lookup[label].add(rule["id"])
     for label, expected in lookup.items():
-        results = search(label, limit=1)
-        assert results and results[0]["rule"]["id"] in expected, label
+        for query in (label, f"«{label}»"):
+            results = search(query, limit=len(expected))
+            assert {hit["rule"]["id"] for hit in results} == expected, query
+
+
+@pytest.mark.parametrize("query,expected,rationale", [
+    ("« با »", "GRM-006", "alias"),
+    ('"reference"', "DSC-002", "alias"),
+    ("“حرف اضافه مركب”", "ORT-040", "alias"),
+    ("«به وسيلهٔ»", "GRM-014", "alias"),
+    ("«اين» و «آن»", "ORT-009", "title"),
+    ("««این» و «آن»»", "ORT-009", "title"),
+    ("«چه»", "ORT-010", "title"),
+    ("« »", "PUN-007", "alias"),
+    ("«ك»", "PUN-011", "alias"),
+    ("«ي»", "PUN-011", "alias"),
+    ("«كتاب علي»", "PUN-011", "example"),
+    ("«كتاب‌هايم»", "ORT-017", "alias"),
+])
+def test_quoted_labels_preserve_title_and_keyboard_distinctions(query, expected, rationale):
+    env, error = api.call("search_rules", {"query": query, "context_text": "نامه   رسید.", "limit": 1})
+    assert not error
+    hit = env["data"]["results"][0]
+    assert (hit["id"], hit["match_rationale"]) == (expected, rationale)
+    if rationale == "example":
+        assert hit["matched_example"]["wrong"] == "كتاب علي"
+
+
+@pytest.mark.parametrize("query", ["«نامه   رسید.»", "“نامه   رسید.”", '"نامه   رسید."'])
+def test_wrapped_example_preserves_internal_spacing(query):
+    env, error = api.call("search_rules", {"query": query, "context_text": "كتاب علي", "limit": 1})
+    assert not error
+    hit = env["data"]["results"][0]
+    assert (hit["id"], hit["match_rationale"]) == ("PUN-012", "example")
+    assert hit["matched_example"]["wrong"] == "نامه   رسید."
+    assert hit["matched_example"]["right"] == "نامه رسید."
 
 
 def test_counter_lookup_keeps_conversational_exception():
@@ -280,7 +314,79 @@ def test_implicit_reasoning_questions_retrieve_the_rule(target, question):
     assert (first["id"], first["match_rationale"]) == (target, "normalized")
 
 
+@pytest.mark.parametrize("target,question", [
+    ("DSC-009", "شرکت را به خانواده تشبیه کرده و از آن نتیجه گرفته که اعتراض بی‌احترامی است. آیا این استدلال درست است؟"),
+    ("DSC-009", "دانشگاه مانند یک کارخانه است؛ پس باید استادان را با تعداد مقاله سنجید. این نتیجه‌گیری معتبر است؟"),
+    ("DSC-009", "چون شهر مثل خانه است، باید شهردار مثل پدر تصمیم بگیرد. آیا این دلیل قانع‌کننده است؟"),
+    ("DSC-009", "دو مدرسه به یک اندازه کلاس دارند. آیا از این شباهت می‌توان نتیجه گرفت که هزینه‌هایشان یکسان است؟"),
+    ("DSC-009", "نویسنده می‌گوید کشور مثل کشتی است، پس همه باید فرمان ببرند. آیا چنین استدلالی درست است؟"),
+    ("DSC-009", "دو دارو هم‌رنگ‌اند؛ پس اثرشان یکی است. اشکال این قیاس چیست؟"),
+    ("DSC-009", "آیا از شباهت ظاهری دو ابزار می‌شود نتیجه گرفت که کاربردشان هم یکی است؟"),
+    ("DSC-009", "Does the analogy support this conclusion?"),
+    ("DSC-006", "در مقایسهٔ جمعیت تهران با شیراز چه چیزی را باید در طرف دوم تکرار کنم؟"),
+    ("DSC-006", "در جمله «درآمد پزشکان بیشتر از معلمان است» دو طرف مقایسه هم‌جنس نیستند. چه بنویسم؟"),
+    ("DSC-006", "در عبارت «حقوق علی از رضا بیشتر است» آیا باید حقوق را دوباره بیاورم؟"),
+    ("DSC-006", "آیا در مقایسه دو گروه باید ساختار دو طرف یکسان باشد؟"),
+    ("DSC-006", "در گزارش میانگین گروه اول را با خود گروه دوم مقایسه کرده‌اند. چه کلمه‌ای افتاده؟"),
+    ("DSC-006", "آیا «در مقایسه با» و «نسبت به» را با هم بیاورم؟"),
+    ("DSC-006", "قیمت مسکن در تهران را با شیراز مقایسه کردم. ساختار جمله درست است؟"),
+])
+@pytest.mark.parametrize("context", ["", "نامه   رسید."])
+def test_search_distinguishes_analogy_from_comparison_wording(target, question, context):
+    env, error = api.call("search_rules", {"query": question, "context_text": context, "limit": 1})
+    assert not error
+    result = env["data"]["results"][0]
+    assert result["id"] == target
+    assert result["action"] == ("flag" if target == "DSC-009" else "suggest")
+
+
+@pytest.mark.parametrize("question", [
+    "کلمهٔ «قیاس» را درست نوشته‌ام؟",
+    "در قیاس با پارسال فروش بیشتر است. آیا عبارت «در قیاس با» درست است؟",
+    "مثل دفعه قبل همه دیر رسیدند، پس جلسه عقب افتاد. آیا این استدلال درست است؟",
+    "چون مثل همیشه باران آمد، خیابان خیس شد. آیا این نتیجه درست است؟",
+    "گزارش را بیشتر از حد طولانی کردم. گزارش را دوباره بنویسم؟",
+    "برای مقایسهٔ دو روش، هر دو بخش مقاله را حذف کنم؟",
+    "در مقایسه با نسخه قدیم یک عبارت حذف شده است. این کار مجاز است؟",
+    "نوشته مثل گزارش قبلی است، پس کوتاهش می‌کنم. برای درستی نتیجه‌گیری نیم‌فاصله لازم است؟",
+])
+def test_incidental_comparisons_do_not_override_an_exact_context_example(question):
+    env, error = api.call("search_rules", {"query": question, "context_text": "نامه   رسید.", "limit": 1})
+    assert not error
+    assert env["data"]["results"][0]["match_rationale"] == "context_example"
+
+
+@pytest.mark.parametrize("query", ["در قیاس با", "در قیاس با دیروز، فروش افت کرده. آیا این جمله درست است؟"])
+def test_comparison_phrase_is_not_a_logical_analogy(query):
+    env, error = api.call("search_rules", {"query": query, "limit": 1})
+    assert not error
+    assert env["data"]["results"][0]["id"] == "DSC-006"
+
+
+@pytest.mark.parametrize("question", [
+    "ورود منوط به ارائه کارت است. آیا ارائه کارت ورود را تضمین می‌کند؟",
+    "گفته‌اند ثبت‌نام فقط با پرداخت هزینه انجام می‌شود. یعنی هرکس هزینه را پرداخت کند حتماً ثبت‌نام می‌شود؟",
+    "فقط کسانی که در آزمون قبول شده‌اند به مصاحبه دعوت می‌شوند. پس هرکس قبول شود دعوت می‌شود؟",
+    "تا فرم را پر نکنید درخواست بررسی نمی‌شود. اگر فرم را پر کنم حتماً درخواست بررسی می‌شود؟",
+    "بدون امضا پرونده را قبول نمی‌کنند. آیا صرف امضا برای پذیرش پرونده بس است؟",
+    "بدون کارت، ورود ممنوع است. آیا داشتن کارت ورود را تضمین می‌کند؟",
+    "بدون کارت اجازه ورود نمی‌دهند. اگر کارت داشته باشم، حتماً اجازه ورود می‌دهند؟",
+])
+@pytest.mark.parametrize("context", ["", "نامه   رسید."])
+def test_search_identifies_inference_from_a_prerequisite(question, context):
+    env, error = api.call("search_rules", {"query": question, "context_text": context, "limit": 1})
+    assert not error
+    result = env["data"]["results"][0]
+    assert (result["id"], result["action"]) == ("GRM-051", "flag")
+
+
 @pytest.mark.parametrize("rule_id,question", [
+    ("GRM-051", "بدون کارت ورود ممنوع است. آیا ورود فردا هم حتماً ممنوع است؟"),
+    ("GRM-051", "بدون رسید پول پس نمی‌دهند. آیا فردا پول را حتماً به بانک ببرم؟"),
+    ("GRM-051", "تا فردا هیچ نامه‌ای نمی‌رسد. فردا نامه حتماً می‌رسد؟"),
+    ("GRM-051", "بدون مدرک، اجازه ثبت‌نام نمی‌دهند. آیا مدرک را حتماً اصلش را ببرم؟"),
+    ("GRM-051", "بدون رسید پول پس نمی‌دهند. آیا کپی رسید به جای اصل آن کافی است؟"),
+    ("GRM-051", "بدون معرفی‌نامه پذیرش نمی‌کنند. آیا کپی معرفی‌نامه کافی است؟"),
     ("DSC-009", "خط اول را مثل خط دوم بنویسم یا طول دو جمله فرق داشته باشد؟"),
     ("DSC-009", "نویسنده می‌گوید راه بسته است، پس دیر می‌رسیم. ایراد این دلیل چیست؟"),
     ("DSC-009", "دفتر مثل دیروز خلوت است. راه بسته است، پس دیر می‌رسیم. ایراد این دلیل چیست؟"),
@@ -611,6 +717,194 @@ def test_search_prioritizes_reference_mismatches_over_bibliography_format(questi
     assert not error
     result = env["data"]["results"][0]
     assert (result["id"], result["match_rationale"]) == ("TRM-014", "reference_mismatch")
+
+
+@pytest.mark.parametrize("query", [
+    "در شرح نتایج ۲۱٪ و در جدول ۱۲٪ آمده، کدام را نگه دارم؟",
+    "تعداد بیماران در جدول با خلاصه مقاله نمی‌خواند.",
+    "در متن ۳۴ نفر و در جدول ۲ برای همین گروه ۴۳ نفر آمده است.",
+    "The abstract says 37 patients but Table 2 says 35. Which is right?",
+])
+def test_table_discrepancy_outranks_unrelated_context(query):
+    env, error = api.call("search_rules", {"query": query, "context_text": "نامه   رسید.", "limit": 1})
+    assert not error
+    result = env["data"]["results"][0]
+    assert (result["id"], result["match_rationale"], result["action"]) == ("INT-017", "table_mismatch", "flag")
+
+
+@pytest.mark.parametrize("query", [
+    "در متن ۲۱٫۰٪ و در جدول 21% نوشته‌ام. علامت درصد را چگونه بنویسم؟",
+    "در جدول ۲ تعداد ۳۵ نفر آمده و در متن ۱۲٪ نوشته شده است.",
+    "در جدول ۲ برای دو گروه ۱۰ نفر و ۲۰ نفر داریم. در متن اعداد را با رقم بیاورم؟",
+    "The abstract says 37 patients but Table 2 reports 35 percent.",
+    "The text reports 10 percent and Table 10 shows 10.00%.",
+    "تفاوت قلم جدول با متن چقدر باشد؟",
+    "تعداد سطرهای جدول با تعداد سطرهای متن متفاوت است. فونت را عوض کنم؟",
+    "تعداد کلمات در چکیده و جدول متفاوت است. محدودیت واژه‌ها چیست؟",
+    "در متن ۱۰ نفر و در جدول ۲۰ نفر داریم. اعداد را فارسی بنویسم یا لاتین؟",
+])
+def test_table_formatting_does_not_trigger_numeric_disagreement(query):
+    env, error = api.call("search_rules", {"query": query, "limit": 5})
+    assert not error
+    assert all(r["match_rationale"] != "table_mismatch" for r in env["data"]["results"])
+
+
+@pytest.mark.parametrize("target,query", [
+    ("GRM-052", "بعد از «اگر» همیشه مضارع التزامی لازم است؟"),
+    ("GRM-052", "در «اگر فردا خبری شد» چرا برای آینده ماضی ساده آورده‌اند؟"),
+    ("GRM-052", "فرق «اگر رسیده باشد» با «اگر رسیده بود» چیست؟"),
+    ("GRM-053", "در جملهٔ «مترجمی می‌خواستیم که متن را تحویل بدهد» چرا فعل دوم گذشته نیست؟"),
+    ("GRM-053", "«دنبال کسی بودم که گزارش را بنویسد» با «دنبال کسی بودم که گزارش را نوشته بود» چه تفاوتی دارد؟"),
+    ("STY-023", "می‌شود برای پرهیز از تکرار به جای «صرفه‌جو» بنویسم «خسیس»؟"),
+    ("STY-023", "فرق «پیگیری» و «سماجت» در لحن چیست؟"),
+    ("STY-023", "دو کلمه هم‌معنی‌اند ولی یکی بار منفی دارد. در ویرایش چه کنم؟"),
+])
+def test_draft_guidance_for_mood_and_connotation_stays_advisory(target, query):
+    env, error = api.call("search_rules", {"query": query, "limit": 1})
+    assert not error
+    result = env["data"]["results"][0]
+    assert (result["id"], result["status"], result["action"]) == (target, "draft", "flag")
+    assert result["severity"] == "advisory" and result["citations"]
+
+
+@pytest.mark.parametrize("target,query", [
+    ("GRM-015", "در جمله شرطی خلاف واقع ماضی بعید درست است؟"),
+    ("GRM-015", "برای شرط محال در گذشته چه زمانی بیاورم؟"),
+    ("GRM-015", "کاش دیروز به مهمانی بروم درست است؟"),
+    ("USG-028", "در نقل قول «گفت» را با «ادعا کرد» عوض کنم؟"),
+    ("PUN-002", "پس از «اگر» ویرگول می‌گذاریم؟"),
+    ("PUN-002", "پیش از «که» باید ویرگول بگذارم؟"),
+    ("PUN-002", "بعد از منادا کاما می‌آید؟"),
+    ("PUN-001", "قبل از ویرگول فاصله لازم است؟"),
+    ("PUN-005", "بعد از جمله نقطه‌ویرگول لازم است؟"),
+])
+def test_condition_and_synonym_rules_leave_adjacent_topics_discoverable(target, query):
+    env, error = api.call("search_rules", {"query": query, "limit": 1})
+    assert not error
+    assert env["data"]["results"][0]["id"] == target
+
+
+@pytest.mark.parametrize("target,query", [
+    ("INT-018", "فرق نباید و لازم نیست چیست؟"),
+    ("INT-018", "«الزامی نیست» را می‌شود به «ممنوع است» تغییر داد؟"),
+    ("INT-018", "در دستورالعمل «بهتر است» را «باید» بنویسم؟"),
+    ("DSC-013", "از درستی هر دو مقدمه می‌شود نتیجه گرفت که نتیجه هم درست است؟"),
+    ("DSC-013", "اگر مقدمات درست باشند ممکن است نتیجه غلط باشد؟"),
+    ("DSC-013", "Is the conclusion valid if the premises are true?"),
+])
+@pytest.mark.parametrize("context", ["", "نامه   رسید."])
+def test_obligation_and_inference_preserve_evidence_class(target, query, context):
+    env, error = api.call("search_rules", {"query": query, "context_text": context, "limit": 1})
+    assert not error
+    result = env["data"]["results"][0]
+    assert (result["id"], result["action"], result["status"]) == (target, "flag", "draft")
+    if target == "INT-018":
+        assert result["evidence_class"] == "editorial_synthesis" and not result["citations"]
+    else:
+        assert result["evidence_class"] == "sourced"
+        assert any("samiee-1386" in c and "۱۰۳" in c for c in result["citations"])
+
+
+@pytest.mark.parametrize("query", [
+    "چطور در مقدمهٔ مقاله به نتیجهٔ درست پژوهش اشاره کنم؟",
+    "بهتر است چه بنویسم؟ آیا باید نام منبع را بیاورم؟",
+    "آیا باید «لازم نیست» را در گیومه بنویسم؟",
+    "«نباید» و «لازم نیست» را با چه وجهی بنویسم؟",
+    "فرق «باید» با «نباید» در جای نون نفی چیست؟",
+    "آیا «اختیاری» را باید با یای فارسی بنویسم؟",
+])
+def test_incidental_modal_words_and_article_introductions_leave_context_in_control(query):
+    env, error = api.call("search_rules", {"query": query, "context_text": "نامه   رسید.", "limit": 1})
+    assert not error
+    assert env["data"]["results"][0]["id"] == "PUN-012"
+
+
+@pytest.mark.parametrize("target,query", [
+    ("GRM-037", "«باید تا حالا رسیده باشد» یعنی موظف است برسد؟"),
+    ("GRM-017", "آیا بعد از «نباید» فعل التزامی می‌آید؟"),
+    ("STY-010", "در نگارش راهنمای کاربر هر گام را چطور بنویسم؟"),
+    ("DSC-009", "آیا شباهت دو گروه برای نتیجه‌گیری کافی است؟"),
+    ("DSC-013", "برخی اعضای انجمن مترجم و برخی ویراستارند. آیا حتماً کسی هر دو کار را انجام می‌دهد؟"),
+    ("INT-018", "استفاده از فرم اختیاری است. می‌توان نوشت از فرم استفاده نکنید؟"),
+])
+def test_distinguish_grammar_and_instructions_from_logical_force(target, query):
+    env, error = api.call("search_rules", {"query": query, "limit": 1})
+    assert not error
+    assert env["data"]["results"][0]["id"] == target
+
+
+@pytest.mark.parametrize("query,expected", [
+    ("برای نویسنده علت تغییر بند آخر را چطور توضیح بدهم؟", "INT-006"),
+    ("دلیل ویرایش جملهٔ نتیجه‌گیری را چطور مستند کنم؟", "INT-006"),
+    ("علت تغییر فعل‌ها را به ویراستار چطور نشان بدهم؟", "INT-006"),
+    ("علت تغییر دمای آب را در گزارش چطور توضیح بدهم؟", "PUN-012"),
+])
+def test_edit_reporting_distinguishes_text_changes_from_changes_in_the_subject(query, expected):
+    env, error = api.call("search_rules", {"query": query, "context_text": "نامه   رسید.", "limit": 1})
+    assert not error
+    assert env["data"]["results"][0]["id"] == expected
+
+
+@pytest.mark.parametrize("target,query", [
+    ("INT-019", "آیا «مشخص نیست طرح تصویب شده باشد» را می‌شود «طرح تصویب نشده است» نوشت؟"),
+    ("INT-019", "«معلوم نیست جلسه برگزار شده باشد» یعنی «جلسه برگزار نشده است»؟"),
+    ("INT-019", "آیا «همه نیامدند» با «هیچ‌کس نیامد» یک معنا دارد؟"),
+    ("TRM-015", "اگر سه شعبه روی هم دوازده گزارش فرستادند، می‌شود نوشت هر شعبه چهار گزارش فرستاد؟"),
+    ("TRM-015", "در «هر دانش‌آموز دو برگه دریافت می‌کند» حذف هر چه اثری دارد؟"),
+    ("TRM-015", "در «برای هر نفر دو نسخه» اگر «هر» را برداریم چه تغییری می‌کند؟"),
+    ("TRM-015", "هرکدام از سه شعبه دو گزارش دارند، جمع کل چند تاست؟"),
+    ("DSC-014", "ملاک تقسیم‌بندی را چطور با هدف گزارش بسنجیم؟"),
+    ("DSC-014", "وقتی معیار طبقه‌بندی با نیاز خواننده ارتباط ندارد چه کنم؟"),
+])
+@pytest.mark.parametrize("context", ["", "نامه   رسید."])
+def test_scope_and_classification_drafts_remain_advisory(target, query, context):
+    env, error = api.call("search_rules", {"query": query, "context_text": context, "limit": 1})
+    assert not error
+    result = env["data"]["results"][0]
+    assert (result["id"], result["action"], result["severity"], result["status"]) == (
+        target, "flag", "advisory", "draft"
+    )
+    if target == "INT-019":
+        assert result["evidence_class"] == "editorial_synthesis" and not result["citations"]
+    else:
+        source, pages = {"TRM-015": ("anvari-givi-2", "۱۸۹–۱۹۰"), "DSC-014": ("samiee-1386", "۱۱۵")}[target]
+        assert result["evidence_class"] == "sourced"
+        assert any(source in c and pages in c for c in result["citations"])
+
+
+@pytest.mark.parametrize("target,query", [
+    ("GRM-022", "اگر «فقط» را قبل از تعداد افراد بگذارم معنی جمله عوض می‌شود؟"),
+    ("GRM-022", "فقط ده نفر شماره‌شان را نوشتند یا ده نفر فقط شماره‌شان را نوشتند؟"),
+    ("GRM-005", "«برخی» به فعل مفرد نیاز دارد یا جمع؟"),
+    ("GRM-050", "در «هیچ به اصفهان رفته‌ای؟» باید فعل را منفی کرد؟"),
+    ("GRM-050", "در پرسش با «هرگز» باید فعل منفی باشد؟"),
+    ("GRM-012", "در جملهٔ «همه نیامدند» نون نفی کجا می‌آید؟"),
+    ("GRM-043", "در پرسش منفی بله یعنی قبول یا رد؟"),
+    ("ORT-013", "دو بسته هر کدام پنج جلد کتاب دارند، «هرکدام» را چطور بنویسم؟"),
+    ("ORT-013", "«هیچ‌کس» نیم‌فاصله دارد؟"),
+    ("PUN-002", "در «فقط ده نفر آمدند یا ده نفر فقط ثبت‌نام کردند» ویرگول لازم است؟"),
+    ("DSC-005", "در تقسیم‌بندی موضوع چگونه از خلط ملاک‌ها جلوگیری کنیم؟"),
+    ("DSC-005", "دسته‌بندی متن به بندها چگونه باشد؟"),
+    ("DSC-005", "در تقسیم‌بندی یک بار بر اساس محل و بار دیگر بر اساس زمان گروه ساخته‌ام؛ اشکال چیست؟"),
+    ("TRM-011", "شرکت‌کنندگان دوبه‌دو وارد شدند. کل افراد چند نفر بوده‌اند؟"),
+])
+def test_scope_words_do_not_hide_more_specific_questions(target, query):
+    env, error = api.call("search_rules", {"query": query, "limit": 1})
+    assert not error
+    assert env["data"]["results"][0]["id"] == target
+
+
+@pytest.mark.parametrize("query", [
+    "برای هر نفر دو فرم داریم. در مجموع چند پرونده ثبت شده است؟",
+    "«همه» را درست نوشته‌ام؟ «هیچ» یعنی چه؟",
+    "معلوم نیست. می‌شود نوشت «طرح تصویب نشده است»؟",
+    "در «هر کلاس در مجموع دو نماینده دارد» باید نیم‌فاصله بگذارم؟",
+    "«هیچ‌کس» در پرسش با فعل منفی نیم‌فاصله دارد؟",
+])
+def test_scope_cues_cannot_override_context_across_questions_or_for_spelling(query):
+    env, error = api.call("search_rules", {"query": query, "context_text": "نامه   رسید.", "limit": 1})
+    assert not error
+    assert env["data"]["results"][0]["id"] == "PUN-012"
 
 
 def test_multiple_publication_years_alone_do_not_imply_a_citation_mismatch():
